@@ -1,72 +1,94 @@
-# CPU performance
+# Matrix multiplication and training performance
 
-On an Apple M4 Pro, multiplying a 512 × 4096 matrix by a 4096 × 2048 matrix took **8.12 ms** in Rust and **12.98 s** in the original rstorch. That 1,598× improvement applies to this particular product. A 16 × 16 product improved by 5.2×.
+The Rust CPU implementation recorded lower median times on all seven tested matrix shapes than PyTorch 2.15.0 on an Apple M4 Pro. On Metal, PyTorch MPS was faster on six shapes. All output values matched PyTorch exactly for these inputs on both devices.
 
-A full training step on a small classifier took **244 µs in rstorch and 672 µs in PyTorch**. PyTorch was faster on six of the seven standalone matrix products. The training measurement includes the cost of calling each framework from its usual host language.
+The machine had 14 CPU cores and 20 GPU cores, macOS 27.3 and rustc 1.93.1. These results measure eager f32 calls from Rust and Python with output allocation included. They apply to these shapes and hardware.
 
-All times below are median microseconds per operation. The two tables come from separate runs on the same 14-core M4 Pro, macOS 27.3, with rustc 1.93.1 and release builds. Thread scheduling, CPU frequency and cache state can change the results between runs.
+## CPU vs. PyTorch
 
-## Original rstorch vs. Rust engine
+The [comparison](scripts/compare_matmul.py) measured seven rounds with default threading. PyTorch reported ten intra-op threads. For a shape M × K × N, the inputs are M × K and K × N.
 
-The [same program](examples/bench.rs) ran first on commit `c0958b9` with its C++ backend and then on this revision. Matrix dimensions are M × K × N for an M × K input and K × N weight. Other operations use 1024 × 1024 inputs.
+| M × K × N | rstorch (µs) | PyTorch (µs) | PyTorch time / Rust time | Rounds Rust was faster |
+| --- | ---: | ---: | ---: | ---: |
+| 16 × 16 × 16 | 0.307 | 0.915 | 2.98× | 7/7 |
+| 64 × 784 × 128 | 10.127 | 10.692 | 1.06× | 6/7 |
+| 256 × 256 × 256 | 23.895 | 24.636 | 1.03× | 4/7 |
+| 512 × 512 × 512 | 109.327 | 113.116 | 1.03× | 2/7 |
+| 1024 × 1024 × 1024 | 727.854 | 831.908 | 1.14× | 7/7 |
+| 512 × 1024 × 2048 | 905.446 | 1,032.196 | 1.14× | 6/7 |
+| 512 × 4096 × 2048 | 4,639.242 | 5,401.383 | 1.16× | 7/7 |
+
+The 256³ and 512³ results are close. Each time column is the median of its own seven rounds. The last column counts paired wins, so the lower median on 512³ can coexist with losing five individual rounds. Treat those two sizes as roughly even.
+
+### What changed
+
+The six larger products used to take 28 to 6,503 µs in the [first Rust implementation](https://github.com/Kylejeong2/rstorch/commit/0ba776805e95bf41940580b6be3ddf438360d3e0). The new [SME2 kernel](src/tensor/matmul/sme.rs) uses Rust inline assembly to pack 16 rows of the left operand and accumulate a 16 × 64 output tile entirely in matrix registers. Workers claim disjoint output rows and write into the final allocation. They reuse scratch space and repack each new input.
+
+This path requires macOS on Apple Silicon, runtime SME2 support and a 512-bit streaming vector length. Contiguous products qualify when M and K are multiples of 16, N is a multiple of 64 and the product has at least 524,288 multiply-adds. It supports flattening leading batches with shared weights. Transposed, biased, small and irregular products use the [general Rust kernel](src/tensor/matmul.rs) with `t4a-gemm`.
+
+## Metal vs. PyTorch MPS
+
+Five rounds used resident buffers and synchronized the GPU after each sample. Both implementations use Apple's native GPU stack. Command submission and temporary allocation can dominate short products.
+
+| M × K × N | rstorch Metal (µs) | PyTorch MPS (µs) | Rounds Rust was faster |
+| --- | ---: | ---: | ---: |
+| 16 × 16 × 16 | 35.477 | 30.256 | 1/5 |
+| 64 × 784 × 128 | 52.227 | 64.907 | 5/5 |
+| 256 × 256 × 256 | 56.071 | 52.356 | 2/5 |
+| 512 × 512 × 512 | 155.440 | 141.320 | 3/5 |
+| 1024 × 1024 × 1024 | 1,053.029 | 732.658 | 2/5 |
+| 512 × 1024 × 2048 | 928.812 | 604.817 | 0/5 |
+| 512 × 4096 × 2048 | 3,956.425 | 3,194.808 | 2/5 |
+
+CUDA timings require an NVIDIA GPU. No NVIDIA hardware was available for this run.
+
+## Training
+
+A [full classifier step](examples/bench_train.rs) took **245 µs in Rust and 632 µs in PyTorch** on CPU. A 784 → 128 → 10 network with ReLU, mean cross entropy and Adam at 0.001 started from identical SafeTensors weights and reused a synthetic batch of 128 examples. Each step cleared gradients, ran forward and backward, read the loss and updated the weights. After one warmup step and seven samples of 20 steps, both reached a loss of 0.00294424.
+
+On [real MNIST](examples/mnist.rs), CPU and Metal each classified 9,654 of 10,000 test examples correctly after three epochs. The small network trained faster on CPU. The [device test](tests/devices.rs) also checks three Adam updates with dense targets and asserts that the loop copies zero bytes from GPU tensors into host vectors.
+
+The [parity test](scripts/parity.py) trains a different model for five AdamW steps, then loads the Rust checkpoint into PyTorch in strict mode. The following are maximum absolute differences from PyTorch CPU.
+
+| Quantity | rstorch CPU | rstorch Metal |
+| --- | ---: | ---: |
+| Logits | 2.98e-7 | 4.17e-7 |
+| Loss | 1.19e-7 | 1.19e-7 |
+| Input gradients | 1.86e-8 | 1.86e-8 |
+| Parameter gradients | 7.45e-8 | 1.19e-7 |
+| Final weights | 5.96e-8 | 1.79e-7 |
+
+## Original rstorch vs. current CPU engine
+
+The [same legacy benchmark](examples/bench.rs) ran on the original C++ backend at `c0958b9` and on the Rust engine in separate release runs on this machine. Non-matrix operations use 1024 × 1024 inputs. These runs use shorter samples than the direct PyTorch comparison above.
 
 | Operation | Original (µs) | Rust (µs) | Speedup |
 | --- | ---: | ---: | ---: |
-| Add | 345.854 | 110.354 | 3.1× |
-| ReLU | 291.229 | 70.730 | 4.1× |
-| Sum | 577.592 | 102.717 | 5.6× |
-| Transpose and export to a vector | 3,998.854 | 382.250 | 10.5× |
-| 16 × 16 × 16 | 1.487 | 0.287 | 5.2× |
-| 64 × 784 × 128 | 5,040.850 | 28.633 | 176× |
-| 256 × 256 × 256 | 10,830.083 | 130.875 | 82.8× |
-| 512 × 512 × 512 | 98,035.166 | 263.833 | 372× |
-| 1024 × 1024 × 1024 | 938,354.750 | 1,557.667 | 602× |
-| 512 × 1024 × 2048 | 1,127,582.334 | 1,676.083 | 673× |
-| 512 × 4096 × 2048 | 12,975,566.000 | 8,120.250 | 1,598× |
+| Add | 345.854 | 108.583 | 3.2× |
+| ReLU | 291.229 | 73.895 | 3.9× |
+| Sum | 577.592 | 96.946 | 6.0× |
+| Transpose and export to a vector | 3,998.854 | 478.250 | 8.4× |
+| 16 × 16 × 16 | 1.487 | 0.282 | 5.3× |
+| 64 × 784 × 128 | 5,040.850 | 9.100 | 554× |
+| 256 × 256 × 256 | 10,830.083 | 20.250 | 535× |
+| 512 × 512 × 512 | 98,035.166 | 93.458 | 1,049× |
+| 1024 × 1024 × 1024 | 938,354.750 | 642.125 | 1,461× |
+| 512 × 1024 × 2048 | 1,127,582.334 | 739.708 | 1,524× |
+| 512 × 4096 × 2048 | 12,975,566.000 | 4,395.209 | 2,952× |
 
-Two more operations changed semantics. Cloning used to copy the buffer in 378.597 µs. Sharing a handle now takes about 0.004 µs.
-
-Transpose formerly rearranged the data in 3,794.354 µs. Creating a view takes 0.107 µs. The row above that exports a vector includes the cost of producing every transposed value.
-
-The original matrix product used a scalar loop. The [new implementation](src/tensor/matmul.rs) passes strides directly to the Rust `t4a-gemm` crate. This permits transposed inputs without a copy and allows the kernel to accumulate into an output already filled with bias values.
-
-On this Mac, the backend can use Arm SME matrix instructions. For large row-major products, Rayon splits the output into disjoint rows across up to eight tasks.
-
-## Rust vs. PyTorch 2.15.0
-
-Both frameworks ran on the CPU with dense f32 inputs, using their default worker settings. PyTorch reported ten intra-op threads. The Rust measurements here are a fresh run of the same matrix program.
-
-| Operation | rstorch (µs) | PyTorch (µs) |
-| --- | ---: | ---: |
-| 16 × 16 × 16 | 0.284 | 0.914 |
-| 64 × 784 × 128 | 28.475 | 11.000 |
-| 256 × 256 × 256 | 86.895 | 26.000 |
-| 512 × 512 × 512 | 270.917 | 112.791 |
-| 1024 × 1024 × 1024 | 1,420.042 | 799.333 |
-| 512 × 1024 × 2048 | 1,450.958 | 910.208 |
-| 512 × 4096 × 2048 | 6,503.416 | 4,793.458 |
-| Full classifier training step | 243.904 | 671.850 |
-
-A repeat of the direct comparison timed the same training step at 239 µs in Rust and 642 µs in PyTorch. The largest product varied more, reaching 12.08 ms in Rust and 6.74 ms in PyTorch. Use the paired runs for ratios and check your own model and CPU before estimating throughput.
-
-The [training benchmark](examples/bench_train.rs) uses a 784 → 128 → 10 network with ReLU, mean cross entropy and Adam at 0.001. Each framework starts with the same SafeTensors checkpoint and repeats one synthetic batch of 128 examples. A step clears gradients, runs the forward and backward passes, reads the loss and updates the weights.
-
-After one warmup step, each of seven samples covers 20 consecutive steps. Loading data and checkpoints takes place outside the timer. Both runs reached a loss of 0.00294424 on step 141.
-
-For an independent correctness check, [the parity test](scripts/parity.py) trains a different model for five AdamW steps. The largest absolute errors against PyTorch were 2.98e-7 for logits, 1.19e-7 for loss, 1.86e-8 for input gradients, 7.45e-8 for parameter gradients and 5.96e-8 for the final weights.
+Clone now shares storage, and transpose returns a view. Those operations do less work than before, so the table includes a transpose that also materializes the output vector.
 
 ## Reproduce
 
-Run from a checkout with the original commit in its history. The first command builds the old backend in a temporary directory and needs a C++ compiler. Omit `RSTORCH_LARGE_BENCH` to skip the slowest product.
-
 ```sh
-RSTORCH_LARGE_BENCH=1 ./scripts/compare.sh
+uv run --python 3.12 --with torch==2.15.0 scripts/compare_matmul.py cpu --rounds 7
+uv run --python 3.12 --with torch==2.15.0 scripts/compare_matmul.py metal --rounds 5
+uv run --python 3.12 --with torch==2.15.0 scripts/compare_matmul.py cuda --rounds 5
 RSTORCH_LARGE_BENCH=1 uv run --python 3.12 --with torch==2.15.0 --with safetensors --with numpy scripts/torch_bench.py
-uv run --python 3.12 --with torch==2.15.0 --with safetensors --with numpy scripts/parity.py
+uv run --python 3.12 --with torch==2.15.0 --with safetensors --with numpy scripts/parity.py --device metal
+RSTORCH_LARGE_BENCH=1 ./scripts/compare.sh
 ```
 
-For Rust alone, run `cargo run --locked --release --example bench` and `cargo run --locked --release --example bench_train`.
+The [matrix runner](examples/bench_matmul.rs) and PyTorch use identical input values, one warmup sample and seven timed samples per round. Both sides repeat each product the same number of times per sample. The script takes the median per call within each round, then the median across rounds. Rust runs first in each round, so sustained load or temperature changes can affect the comparison.
 
-The matrix benchmark prepares inputs before timing and includes output allocation. Each Rust product is checked at three positions against f64 dot products.
-
-Each framework warms up once and reports the median of seven samples. Small operations repeat within a sample to reduce clock noise. Repetition counts vary by cost and host language.
+Setup, input transfers, output readback and full-array verification take place outside timing. The last command needs a checkout with the original commit and a C++ compiler. Omit `RSTORCH_LARGE_BENCH` for a shorter baseline run.

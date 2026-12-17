@@ -1,13 +1,16 @@
 flowchart LR
     MNIST --> TensorDataset
     TensorDataset -->|mini-batches| Tensor
-    Tensor -->|shared handle| Storage["Rust f32 buffer"]
     Tensor --> Views["Reshape and permutations"]
+    Tensor --> Storage["Shared storage"]
     Views --> Storage
-    Tensor --> Ops["Elementwise, indexing, reductions, linalg"]
-    Tensor --> GEMM["Matrix kernels and Rayon"]
-    Ops --> Graph["Reverse-mode graph"]
-    GEMM --> Graph
+    Storage --> CPU["Rust CPU kernels, SME2 and Rayon"]
+    Storage --> Metal["Metal buffers, MPS and shaders"]
+    Storage --> CUDA["CUDA buffers, cuBLAS and NVRTC"]
+    Sparse["COO / CSR"] --> CPU
+    CPU --> Graph["Reverse-mode graph"]
+    Metal --> Graph
+    CUDA --> Graph
     Module --> Tensor
     Module -->|named weights and buffers| SafeTensors
     Graph -->|backward| Gradients["Leaf gradients"]
