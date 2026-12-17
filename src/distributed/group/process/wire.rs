@@ -188,13 +188,28 @@ pub(super) trait Peer {
     }
 }
 
+fn prepare_io(
+    socket: &UnixStream,
+    deadline: Deadline,
+    set_timeout: fn(&UnixStream, Option<Duration>) -> io::Result<()>,
+) -> Result<(), String> {
+    match set_timeout(socket, Some(deadline.left()?)) {
+        // Darwin rejects setsockopt with EINVAL after the peer closes, even
+        // when its final commit is still buffered. Nonblocking I/O can drain
+        // those bytes, then report EOF or a broken pipe without hanging.
+        Err(e) if cfg!(target_vendor = "apple") && e.kind() == ErrorKind::InvalidInput => {
+            socket.set_nonblocking(true).map_err(error)
+        }
+        result => result.map_err(error),
+    }
+}
+
 impl Peer for UnixStream {
     // Reapply the remaining time to every partial read/write. A trickling peer
     // cannot reset the full collective timeout with each small message.
     fn send(&self, mut bytes: &[u8], deadline: Deadline) -> Result<(), String> {
         while !bytes.is_empty() {
-            self.set_write_timeout(Some(deadline.left()?))
-                .map_err(error)?;
+            prepare_io(self, deadline, UnixStream::set_write_timeout)?;
             match (&*self).write(bytes) {
                 Ok(0) => return Err("process group peer disconnected".into()),
                 Ok(n) => bytes = &bytes[n..],
@@ -207,8 +222,7 @@ impl Peer for UnixStream {
 
     fn receive(&self, mut bytes: &mut [u8], deadline: Deadline) -> Result<(), String> {
         while !bytes.is_empty() {
-            self.set_read_timeout(Some(deadline.left()?))
-                .map_err(error)?;
+            prepare_io(self, deadline, UnixStream::set_read_timeout)?;
             match (&*self).read(bytes) {
                 Ok(0) => return Err("process group peer disconnected".into()),
                 Ok(n) => bytes = &mut bytes[n..],
@@ -217,5 +231,24 @@ impl Peer for UnixStream {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn buffered_commit_survives_coordinator_exit() {
+        let (root, worker) = UnixStream::pair().unwrap();
+        let deadline = Deadline::new(Duration::from_secs(20)).unwrap();
+        root.send(b"C", deadline).unwrap();
+        drop(root);
+
+        worker.expect(b'C', deadline).unwrap();
+        let error = worker.expect(b'C', deadline).unwrap_err();
+        assert!(error.contains("disconnected"), "{error}");
+        let error = worker.send(b"P", deadline).unwrap_err();
+        assert!(error.contains("disconnected"), "{error}");
     }
 }
