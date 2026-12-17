@@ -1,210 +1,94 @@
-# RSTorch Test Suite
+# Verifying rstorch
 
-This directory contains comprehensive tests for the RSTorch deep learning library, organized into unit tests and integration tests.
+Run these from the crate root. The test suites use local fixtures and require no Python or dataset downloads.
 
-## Test Organization
-
-### Unit Tests (`unit/`)
-Unit tests focus on testing individual components in isolation:
-
-- **`test_tensor_unit.rs`**: Tests individual tensor operations, creation, and memory management
-- **`test_nn_unit.rs`**: Tests neural network components (layers, activations, losses) independently  
-- **`test_optim_unit.rs`**: Tests optimizers and parameter management in isolation
-- **`autograd_test.rs`**: Tests individual autograd backward functions
-- **`test_autograd.rs`**: Comprehensive autograd tests with numerical verification
-- **`basic.rs`**: Basic functionality tests with mock functions
-- **`test_operations.rs`**: Tests for tensor operations
-
-### Integration Tests (`integration/`)
-Integration tests verify that components work together correctly:
-
-- **`test_full_training.rs`**: End-to-end training pipeline verification
-- **`test_nn_components.rs`**: Tests neural network components working together
-- **`test_nn.rs`**: Neural network integration tests
-- **`test_dataset.rs`**: Dataset and data loading integration tests
-- **`distributed_test.rs`**: Distributed training functionality tests
-- **`test_distributed.rs`**: Comprehensive distributed training tests
-
-## Running Tests
-
-### Run All Tests
-```bash
-cargo test
+```sh
+cargo test --locked
+cargo test --locked --release --all-features
+cargo clippy --locked --all-features --all-targets -- -D warnings
+cargo fmt --all --check
+RUSTDOCFLAGS="-D warnings" cargo doc --locked --all-features --no-deps
 ```
 
-### Run Unit Tests Only
-```bash
-cargo test --test "unit/*"
+| Test target | What it checks |
+| --- | --- |
+| `engine` | Finite differences, saved values, repeated edges, a 20,000-op graph, views, reductions, gather and batched products |
+| `test_cpu_kernels` | Matrix results against scalar f64 arithmetic, non-square parallel products, partial tiles and unsupported devices |
+| `neural`, `layers`, `recurrent` | Checkpoints, losses, train/eval, vision, attention and recurrent gradient fixtures |
+| `amp`, `mixed_ops` | Nested precision scopes, forward and backward rounding, scaler resume, overflow handling and skipped updates |
+| `higher_order`, `neural_derivatives` | Repeated derivatives, Hessian-vector products, PyTorch fixtures and finite differences for neural layers |
+| `metal_kernels` | Matrix tiles, partial batches, transposes, buffer reuse and mixed products on Apple GPUs |
+| `inference`, `service_load` | Request bounds, concurrent traffic during reloads, staging and error recovery |
+| `upstream` | Scalar and empty indexing, concatenation, logsumexp and batched linear algebra regressions |
+| `process_group` | Independent Unix workers, rank disagreement, timeouts and worker failure |
+| `multi_device` | Rank placement, uneven shards, overflow across replicas, worker failures, explicit buffer sync and CUDA collectives |
+| `devices` | Device transfers, GPU outputs and gradients, reduction and transpose edge cases, optimizer resume, readback counts and explicit failure on unavailable devices |
+| `sparse`, `checkpoint_cast` | Sparse products and derivatives, mixed floating-point checkpoints and atomic validation |
+| `optimizers` | Multi-step optimizer updates, clipping, shared weights, scheduling and resume |
+| `linalg` | Pivoting, solves, singular matrices, Cholesky and derivatives |
+| `distributed_test`, `test_distributed` | CPU worker synchronization, timeouts and agreement with a combined batch |
+| `test_mnist_training` | Synthetic patterns in local IDX files, corrupted headers, shuffling and a real optimization loop |
+
+For example, `cargo test --test engine` runs just the tensor graph checks. For the real dataset, run `cargo run --locked --release --features download --example mnist`.
+
+## Hardware checks
+
+The standard suites run without requiring a GPU. Run the matching hardware test explicitly. A missing adapter or runtime fails that test.
+
+```sh
+cargo test --locked --release --features metal --test devices --test metal_kernels --test amp --test mixed_ops --test inference --test higher_order --test multi_device --test process_group -- --include-ignored --test-threads=1
+cargo test --locked --release --features cuda --test devices --test amp --test mixed_ops --test inference --test higher_order -- --ignored
+cargo test --locked --release --features cuda --lib device::cuda::tests::adapter_isolation_and_cast_products -- --ignored --exact
+cargo test --locked --release --features nccl --test multi_device --test process_group -- --ignored --test-threads=1
 ```
 
-### Run Integration Tests Only  
-```bash
-cargo test --test "integration/*"
+The final command needs two NVIDIA GPUs and NCCL. It repeats the same update with host staging and direct NCCL transfers. The mixed-precision tests require BF16-capable hardware.
+
+With CUDA enabled, CPU-only tests check the cuBLAS layout for all 16 combinations of transpose and batch broadcasting. The Linux CI job also installs the standalone NVRTC library to compile every kernel to PTX. An NVIDIA GPU is still required to exercise memory transfers, driver launches and cuBLAS execution.
+
+### Reproduce on two NVIDIA GPUs
+
+To run on your own Modal account with a configured profile and sufficient
+credits, use the following command from the repository root. This uses paid
+cloud resources if your account exceeds its included credits.
+
+```sh
+MODAL_PROFILE=my-profile uv run --python 3.12 --with modal==1.5.5 scripts/check_nvidia.py
 ```
 
-### Run Specific Test Files
-```bash
-# Run tensor unit tests
-cargo test --test test_tensor_unit
+The [runner](../scripts/check_nvidia.py) archives the committed version of
+the Rust source, examples, tests, manifests, README and comparison scripts.
+Uncommitted changes stay local. It builds on CPU, then runs the hardware
+tests on two L4 GPUs in a single container with a five-minute timeout.
+It repeats single-process NCCL training four times to catch shutdown faults
+and launches two-process jobs twice each with host and NCCL collectives.
+The PyTorch oracle runs on CPU. Rust selects CUDA and may use host fallbacks.
 
-# Run neural network integration tests
-cargo test --test test_nn_components
+## Live PyTorch comparison
 
-# Run training pipeline tests
-cargo test --test test_full_training
+See [the upstream test guide](../docs/UPSTREAM.md) for the 174 pinned
+PyTorch unittest selectors. Linux CI runs the strict selection and uploads
+a report. It also runs `./scripts/check_package.sh` to test consumption of
+the packaged crate in a clean service.
+
+
+
+```sh
+uv run --python 3.12 --with torch --with safetensors --with numpy scripts/parity.py
+uv run --python 3.12 --with torch --with safetensors --with numpy scripts/parity.py --device metal --mixed
+uv run --python 3.12 --with torch --with safetensors --with numpy scripts/torch_bench.py
+uv run --python 3.12 --with torch scripts/compare_matmul.py cpu --rounds 7
+uv run --python 3.12 --with torch scripts/compare_matmul.py metal --rounds 11
 ```
 
-### Run Tests with Output
-```bash
-cargo test -- --nocapture
-```
+The [parity script](../scripts/parity.py) writes a temporary PyTorch checkpoint, runs the [Rust training example](../examples/parity.rs), and checks five AdamW updates on the same inputs. It compares logits, cross entropy, input gradients, every parameter gradient, input Hessian-vector products and the final weights with `atol=2e-6` and `rtol=2e-5`. It also loads the final Rust checkpoint into PyTorch in strict mode. The model uses two linear layers, GELU and LayerNorm. After the last update, the script also compares a full batch of service predictions.
 
-### Run Tests in Parallel
-```bash
-cargo test -j 4  # Use 4 threads
-```
+With `--mixed`, a separate comparison uses PyTorch to round FP16 and BF16 operands before FP32 products and gradient calculations. It also checks a broadcast addition, SiLU, multiplication and GELU with explicit casts and identity cast derivatives. These checks use the rstorch precision policy.
 
-## Test Categories
+The [matrix comparison](../scripts/compare_matmul.py) also accepts `metal` or `cuda`. It uses the same number of iterations on both sides, synchronizes each sample, and checks each output against PyTorch outside the timer.
 
-### 🔧 **Unit Tests**
-- ✅ Tensor creation and validation
-- ✅ Individual tensor operations (add, mul, matmul, etc.)
-- ✅ Activation functions (ReLU, Sigmoid, Softmax)
-- ✅ Loss functions (MSE, CrossEntropy)  
-- ✅ Neural network layers (Linear)
-- ✅ Parameter management
-- ✅ Optimizers (SGD with momentum)
-- ✅ Autograd backward functions with numerical verification
+The [original timing script](../scripts/torch_bench.py) compares CPU float32 matrix products, including allocation of the output. Each implementation uses its default thread settings and reports a median of seven samples after warmup. Iterations per sample can differ. Small products also measure language and dispatch overhead.
 
-### 🚀 **Integration Tests**
-- ✅ Complete training workflows
-- ✅ Multi-layer neural networks
-- ✅ Model state persistence (save/load)
-- ✅ Batch processing
-- ✅ Parameter updates and gradient flow
-- ✅ Data pipeline integration
-- ✅ Distributed training (when available)
+The same script times 141 steps of a small classifier on a fixed synthetic batch, checking that the initial and final losses agree. See the [measured results](../BENCHMARKS.md).
 
-## Test Coverage
-
-The test suite covers:
-
-### Core Functionality
-- [x] Tensor operations and memory safety
-- [x] Neural network forward passes
-- [x] Loss computation
-- [x] Parameter management and updates
-- [x] Optimizer functionality
-- [x] Model serialization
-
-### Edge Cases
-- [x] Invalid input handling
-- [x] Shape mismatches
-- [x] Null pointer safety
-- [x] Memory management
-- [x] Error propagation
-
-### Performance & Integration
-- [x] Batch processing
-- [x] Multi-layer networks
-- [x] Training loops
-- [x] Gradient computation verification
-
-## Writing New Tests
-
-### Unit Test Guidelines
-1. Test one component at a time
-2. Use descriptive test names: `test_component_behavior()`
-3. Include error cases and edge conditions
-4. Verify exact numerical results where possible
-5. Test both success and failure paths
-
-### Integration Test Guidelines
-1. Test realistic workflows
-2. Combine multiple components
-3. Use realistic data sizes
-4. Test end-to-end functionality
-5. Include performance considerations
-
-### Example Unit Test
-```rust
-#[test]
-fn test_tensor_addition() {
-    let a = Tensor::from_vec(vec![1.0, 2.0], &[2]).expect("Failed to create tensor");
-    let b = Tensor::from_vec(vec![3.0, 4.0], &[2]).expect("Failed to create tensor");
-    
-    let c = a.add(&b);
-    assert_eq!(c.to_vec(), vec![4.0, 6.0], "Addition should be element-wise");
-}
-```
-
-### Example Integration Test
-```rust
-#[test]
-fn test_training_workflow() {
-    let mut model = Linear::new(2, 1, true);
-    let optimizer = SGD::new(model.parameters(), 0.01, 0.9);
-    
-    // Training loop
-    for epoch in 0..10 {
-        let prediction = model.forward(&[&input]);
-        let loss = loss_fn.forward(&[&prediction, &target]);
-        // ... backward pass and optimization
-    }
-    
-    // Verify model learned something
-    assert!(final_loss < initial_loss, "Model should improve over training");
-}
-```
-
-## Troubleshooting
-
-### Common Issues
-
-1. **C++ Backend Not Available**: Some tests may fail if the C++ backend is not compiled
-   - Solution: Ensure build.rs compiles successfully
-   - Check that C++ compiler is available
-
-2. **Memory Safety Issues**: Tests involving raw pointers may fail  
-   - Check tensor creation and cleanup
-   - Verify null pointer handling
-
-3. **Numerical Precision**: Floating-point comparisons may fail
-   - Use appropriate epsilon values for comparisons
-   - Consider using `assert!((a - b).abs() < 1e-6)` instead of `assert_eq!`
-
-4. **Distributed Tests**: May require MPI environment
-   - Set appropriate environment variables
-   - May need to skip on single-machine setups
-
-### Test Debugging
-```bash
-# Run tests with backtrace
-RUST_BACKTRACE=1 cargo test
-
-# Run single test with output
-cargo test test_specific_function -- --nocapture --exact
-
-# Run tests with debug output
-RUST_LOG=debug cargo test
-```
-
-## Contributing
-
-When adding new functionality:
-
-1. **Always add unit tests** for new components
-2. **Add integration tests** for new workflows  
-3. **Test error conditions** and edge cases
-4. **Verify numerical correctness** with known results
-5. **Document test expectations** in comments
-6. **Update this README** if adding new test categories
-
-## Continuous Integration
-
-Tests should pass on:
-- ✅ Linux (Ubuntu latest)
-- ✅ macOS (latest)  
-- ⚠️ Windows (may have C++ backend issues)
-
-All tests are run automatically on pull requests and commits to main branch.
+For comparisons against the original C++ backend use `./scripts/compare.sh` with a full git checkout, a C++ toolchain and the build dependencies of the old revision.

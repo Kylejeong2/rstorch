@@ -20,6 +20,10 @@ impl Batch {
         self.data.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
     pub fn get(&self, idx: usize) -> Option<&Example> {
         self.data.get(idx)
     }

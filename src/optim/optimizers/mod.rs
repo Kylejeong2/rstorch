@@ -1,8 +1,5 @@
-// Optimizers module - Exports optimization algorithms
-// Aggregates all optimizer implementations for model training
-// Connected to: src/optim/optimizers/sgd.rs
-// Used by: src/optim/mod.rs, training scripts, examples
-
+pub mod adam;
 pub mod sgd;
 
+pub use adam::{Adam, AdamW};
 pub use sgd::SGD;

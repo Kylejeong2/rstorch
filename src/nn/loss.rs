@@ -1,138 +1,60 @@
-// Neural network loss functions - MSE and CrossEntropy loss implementations
-// Provides Loss trait and specific loss function implementations for training models
-// Connected to: src/nn/module.rs, src/nn/functional.rs, src/tensor.rs
-// Used by: src/nn/mod.rs, training scripts, tests/test_nn.rs
-
-use crate::nn::module::{Module, ModuleBase, Parameter};
+use super::{functional, Module};
 use crate::Tensor;
-use std::fmt::{self, Display};
+use std::fmt;
 
-pub trait Loss: Module + Display {
-    fn loss(&self, predictions: &Tensor, target: &Tensor) -> Tensor;
-}
-
-pub struct MSELoss {
-    base: ModuleBase,
-}
-
-impl MSELoss {
-    pub fn new() -> Self {
-        Self {
-            base: ModuleBase::new(),
-        }
-    }
-}
-
-impl Display for MSELoss {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "MSELoss()")
-    }
-}
-
-impl Module for MSELoss {
-    fn forward(&self, inputs: &[&Tensor]) -> Result<Tensor, String> {
-        if inputs.len() != 2 {
-            return Err("MSELoss expects exactly 2 inputs".to_string());
-        }
-        Ok(self.loss(inputs[0], inputs[1]))
-    }
-    
-    fn parameters(&self) -> Vec<&dyn Parameter> {
-        self.base.parameters()
-    }
-    
-    fn parameters_mut(&mut self) -> Vec<&mut dyn Parameter> {
-        self.base.parameters_mut()
-    }
-    
-    fn modules(&self) -> Vec<&dyn Module> {
-        self.base.modules()
-    }
-    
-    fn modules_mut(&mut self) -> Vec<&mut dyn Module> {
-        self.base.modules_mut()
-    }
-    
-    fn is_training(&self) -> bool {
-        self.base.is_training()
-    }
-    
-    fn set_training(&mut self, training: bool) {
-        self.base.set_training(training);
-    }
-}
-
-impl Loss for MSELoss {
+pub trait Loss: Module {
     fn loss(&self, predictions: &Tensor, target: &Tensor) -> Tensor {
-        assert_eq!(
-            predictions.shape(),
-            target.shape(),
-            "Labels and predictions shape does not match: {:?} and {:?}",
-            predictions.shape(),
-            target.shape()
-        );
-        
-        let diff = predictions.sub(target);
-        let squared = diff.elementwise_mul(&diff);
-        let sum = squared.sum(-1, false);
-        sum.scalar_mul(1.0 / predictions.numel as f32)
+        self.forward(&[predictions, target])
+            .unwrap_or_else(|e| panic!("{e}"))
     }
 }
 
-pub struct CrossEntropyLoss {
-    base: ModuleBase,
-}
-
-impl CrossEntropyLoss {
-    pub fn new() -> Self {
-        Self {
-            base: ModuleBase::new(),
+macro_rules! loss {
+    ($name:ident, $function:ident) => {
+        pub struct $name {
+            training: bool,
         }
-    }
-}
 
-impl Display for CrossEntropyLoss {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "CrossEntropyLoss()")
-    }
-}
-
-impl Module for CrossEntropyLoss {
-    fn forward(&self, inputs: &[&Tensor]) -> Result<Tensor, String> {
-        if inputs.len() != 2 {
-            return Err("CrossEntropyLoss expects exactly 2 inputs".to_string());
+        impl $name {
+            pub fn new() -> Self {
+                Self { training: true }
+            }
         }
-        Ok(self.loss(inputs[0], inputs[1]))
-    }
-    
-    fn parameters(&self) -> Vec<&dyn Parameter> {
-        self.base.parameters()
-    }
-    
-    fn parameters_mut(&mut self) -> Vec<&mut dyn Parameter> {
-        self.base.parameters_mut()
-    }
-    
-    fn modules(&self) -> Vec<&dyn Module> {
-        self.base.modules()
-    }
-    
-    fn modules_mut(&mut self) -> Vec<&mut dyn Module> {
-        self.base.modules_mut()
-    }
-    
-    fn is_training(&self) -> bool {
-        self.base.is_training()
-    }
-    
-    fn set_training(&mut self, training: bool) {
-        self.base.set_training(training);
-    }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}()", stringify!($name))
+            }
+        }
+
+        impl Module for $name {
+            fn forward(&self, inputs: &[&Tensor]) -> Result<Tensor, String> {
+                let [input, target] = inputs else {
+                    return Err(format!("{} expects exactly two inputs", stringify!($name)));
+                };
+                functional::$function(input, target)
+            }
+
+            fn is_training(&self) -> bool {
+                self.training
+            }
+
+            fn set_training(&mut self, training: bool) {
+                self.training = training;
+            }
+        }
+
+        impl Loss for $name {}
+    };
 }
 
-impl Loss for CrossEntropyLoss {
-    fn loss(&self, input: &Tensor, target: &Tensor) -> Tensor {
-        // Use the functional implementation
-        crate::nn::functional::cross_entropy_loss(input, target)
-    }
-}
+loss!(MSELoss, try_mse_loss);
+loss!(L1Loss, try_l1_loss);
+loss!(CrossEntropyLoss, try_cross_entropy_loss);
+loss!(BCEWithLogitsLoss, try_binary_cross_entropy_with_logits);

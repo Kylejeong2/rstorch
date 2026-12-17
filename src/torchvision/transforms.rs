@@ -45,8 +45,8 @@ impl Compose {
 
 impl Transform for Compose {
     fn apply(&self, input: Tensor) -> Tensor {
-        self.transforms.iter().fold(input, |acc, transform| {
-            transform.apply(acc)
-        })
+        self.transforms
+            .iter()
+            .fold(input, |acc, transform| transform.apply(acc))
     }
 }

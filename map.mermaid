@@ -1,64 +1,25 @@
-classDiagram
-    class Tensor {
-        +data : *mut c_float
-        +shape, strides, device
-        +requires_grad : bool
-        +grad : Option<Tensor>
-    }
-
-    class CTensor
-    CTensor : <<CRepr>>
-
-    class Autograd {
-        +functions
-        +Backward trait
-    }
-    class AutogradFunctions
-
-    class NN {
-        +Module trait
-        +Parameter trait
-        +modules, activation, loss, functional, parallel
-    }
-
-    class Optim {
-        +Optimizer trait
-        +SGD
-    }
-
-    class Utils {
-        +functions
-        +data (Dataset, Dataloader)
-    }
-
-    class TorchVision {
-        +datasets (MNIST)
-        +transforms
-    }
-
-    class Distributed {
-        +distributed.rs
-        +run (main)
-    }
-
-    Tensor <|-- CTensor
-
-    Autograd --> Tensor : builds graph of
-    AutogradFunctions --> Autograd
-
-    NN --> Tensor : consumes
-    NN --> Autograd : uses gradients
-    NNmodules --> NN
-    NNactivation --> NN
-    NNloss --> NN
-    NNparallel --> Distributed
-
-    Optim --> Tensor : updates params
-    Optim --> NN : accesses Parameter
-    SGD --> Optim
-
-    UtilsData --> Tensor : wraps batches
-    TorchVision --> UtilsData : yields
-
-    Distributed --> Tensor
-    Distributed --> NN
+flowchart LR
+    MNIST --> TensorDataset
+    TensorDataset -->|mini-batches| Tensor
+    Tensor --> Views["Reshape and permutations"]
+    Tensor --> Storage["Shared storage"]
+    Views --> Storage
+    Storage --> CPU["Rust CPU kernels, SME2 and Rayon"]
+    Storage --> Metal["Metal buffers, MPS and shaders"]
+    Storage --> CUDA["CUDA buffers, cuBLAS and NVRTC"]
+    Sparse["COO / CSR"] --> CPU
+    AMP["Autocast operands"] --> CPU
+    AMP --> Metal
+    AMP --> CUDA
+    CPU --> Graph["Reverse-mode graph"]
+    Metal --> Graph
+    CUDA --> Graph
+    Module --> Tensor
+    Module -->|named weights and buffers| SafeTensors
+    Graph -->|create graph| Graph
+    Graph -->|backward| Gradients["Leaf gradients"]
+    Gradients -->|optional worker average| ProcessGroup
+    ProcessGroup -->|Host or NCCL| Scaler["Optional unscale and overflow check"]
+    Scaler --> Optimizer
+    Gradients --> Optimizer["SGD, Adam, AdamW"]
+    Optimizer -->|updates| Storage

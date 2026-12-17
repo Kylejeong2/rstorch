@@ -2,22 +2,39 @@
 name = "rstorch"
 version = "0.1.0"
 edition = "2021"
+description = "Tensor operations, higher-order autograd and neural network training on CPU, Metal and CUDA in Rust"
+license = "MIT"
+repository = "https://github.com/Kylejeong2/rstorch"
 
 [dependencies]
 ndarray = "0.15"
-ndarray-rand = "0.14"
-rand = "0.8"
-clap = { version = "4.5", features = ["derive"] }
-anyhow = "1.0"
+gemm = { package = "t4a-gemm", version = "0.21", default-features = false, features = ["rayon", "apple-sme"] }
+rayon = "1.10"
+rand_distr = "0.4"
+libm = "0.2"
+half = "2.7"
+safetensors = "0.8"
+rand = "0.8.6"
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = "1.0.157"
 flate2 = "1.0"
-reqwest = { version = "0.11", features = ["blocking"] }
-tar = "0.4"
-zip = "0.6"
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "native-tls"], optional = true }
+tar = { version = "0.4.45", optional = true }
+zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2"], optional = true }
 
-[build-dependencies]
-cc = "1.0"
+cudarc = { version = "0.19.10", optional = true, default-features = false, features = ["std", "cublas", "nvrtc", "dynamic-loading", "cuda-12000"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = { version = "0.6.5", optional = true }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSError"], optional = true }
+objc2-metal = { version = "0.3.2", default-features = false, features = ["std", "MTLAllocation","MTLBuffer","MTLCommandBuffer","MTLCommandEncoder","MTLCommandQueue","MTLComputeCommandEncoder","MTLComputePipeline","MTLDevice","MTLLibrary","MTLResource","MTLTypes"], optional = true }
+objc2-metal-performance-shaders = { version = "0.3.2", default-features = false, features = ["std","MPSCore","MPSCoreTypes","MPSKernel","MPSMatrix","MPSMatrixMultiplication","MPSMatrixTypes"], optional = true }
+
+[features]
+metal = ["dep:objc2", "dep:objc2-metal", "dep:objc2-metal-performance-shaders", "dep:objc2-foundation"]
+cuda = ["dep:cudarc"]
+nccl = ["cuda", "cudarc/nccl-02022"]
+download = ["dep:reqwest", "dep:tar", "dep:zip"]
 
 # Unit tests
 [[test]]
@@ -78,5 +95,5 @@ name = "test_mnist_training"
 path = "tests/integration/test_mnist_training.rs"
 
 [[test]]
-name = "test_cuda_performance"
-path = "tests/integration/test_cuda_performance.rs" 
+name = "test_cpu_kernels"
+path = "tests/integration/test_cpu_kernels.rs"
