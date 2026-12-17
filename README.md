@@ -1,158 +1,103 @@
-# RStorch
+# rstorch
 
-> PyTorch-style tensor library & deep-learning framework written **entirely in Rust** (with a sprinkle of C/CUDA under the hood).
->
-> • Autograd  • CUDA & Multi-GPU  • nn Modules  • Optimisers  • Datasets  • torch-style API
+Train PyTorch-style models in Rust on the CPU. The tensor engine, automatic differentiation, layers and optimizers run without Python, LibTorch or a C++ build step.
 
----
+The [MNIST example](examples/mnist.rs) trains a 784 → 128 → 10 classifier from scratch. With seed 42 it classified **9,654 of 10,000 test images** correctly after three passes over the 60,000 training images on an M4 Pro. To try it, run the following from this checkout.
 
-## 1. Why RStorch?
-Rust gives us memory-safety, fearless concurrency and zero-cost abstractions.  RStorch keeps PyTorch’s ergonomics while enjoying Rust’s compile-time guarantees.
-
-* Write models in plain idiomatic Rust (`Tensor`, `nn::Module`, `optim::SGD` …)
-* Run them **on CPU or GPU** with the same code (`tensor.to("cuda")`)
-* Scale to **multi-GPU** via NCCL & MPI bindings (`distributed::init_process_group`)  
-* Unit-tested end-to-end – run `cargo test` and watch it train MNIST in seconds.
-
----
-
-## 2. Big-picture architecture
-The repo is split in two worlds – high-level Rust and low-level C/CUDA.  The Mermaid map shows the relationships:
-
-```mermaid
-classDiagram
-    Tensor <|-- CTensor
-    Autograd --> Tensor : builds graph of
-    AutogradFunctions --> Autograd
-    NN --> Tensor : consumes
-    NN --> Autograd : uses gradients
-    NNmodules --> NN
-    NNactivation --> NN
-    NNloss --> NN
-    NNparallel --> Distributed
-    Optim --> Tensor : updates params
-    Optim --> NN : accesses Parameter
-    SGD --> Optim
-    UtilsData --> Tensor : wraps batches
-    TorchVision --> UtilsData : yields
-    Distributed --> Tensor
-    Distributed --> NN
+```sh
+cargo run --locked --release --features download --example mnist
 ```
 
-### 2.1 Core data type
-`Tensor` (Rust) mirrors `CTensor` (C-repr) so we can FFI into highly-optimised kernels.
+The first run downloads the four gzip files into `target/data`. For later runs you can omit `--features download`. The default build reads local IDX files and keeps the HTTP and archive dependencies out of the training path.
 
-### 2.2 Autograd
-`autograd::functions` implements ops with forward & backward; a dynamic graph records Function instances so `tensor.backward()` just works.
+## Train a model
 
-### 2.3 nn
-High-level layers live in `nn/` (linear, convolution, activations, loss, parallel).  Implement the `Module` trait, register `Parameter`s and compose like PyTorch.
+To use the local checkout from a neighboring crate, add a path dependency to its `Cargo.toml`.
 
-### 2.4 Optim
-`optim::Optimizer` trait with an SGD impl today – call `step()` every iteration.
-
-### 2.5 IO / Utils
-`utils::data` wraps `Dataset`, `DataLoader`, batched iteration, shuffling.
-
-### 2.6 GPU & Distributed
-`csrc/` contains **CPU (`cpu.cpp`) and CUDA (`cuda.cu`) kernels**.  `distributed/` wraps NCCL for all-reduce & broadcast so `nn::DataParallel` works.
-
----
-
-## 3. Repository structure
-```
-rstorch/
-├─ src/
-│  ├─ tensor.rs           # Safe Rust wrapper around CTensor + helper methods
-│  ├─ autograd/           # Dynamic graph & Function defs
-│  ├─ nn/                 # Modules, functional API, losses, parallel
-│  ├─ optim/              # Optimisers
-│  ├─ utils/              # Dataset / dataloader helpers
-│  ├─ torchvision/        # Example datasets & transforms (MNIST)
-│  └─ distributed/        # Rust side of multi-GPU + run examples
-├─ src/csrc/              # C/CUDA backend (CPU/GPU kernels, NCCL wrappers)
-│  ├─ tensor.{h,cpp}      # Dispatcher exposed to Rust
-│  ├─ cpu.{h,cpp}         # CPU reference implementations
-│  ├─ cuda.{h,cu}         # Hand-written CUDA kernels (+ host wrappers)
-│  └─ distributed.{h,cpp} # NCCL + MPI helpers
-├─ tests/                 # Exhaustive unit & integration tests
-├─ build.rs               # Compiles C/CUDA and links into the crate
-└─ map.mermaid            # The diagram above
+```toml
+[dependencies]
+rstorch = { path = "../rstorch" }
 ```
 
----
+This example learns the function `2x₁ − 3x₂ + 0.5` and checks its prediction on a new input.
 
-## 4. Quick start
-```bash
-# add the crate – local path for now
-git clone https://github.com/<you>/rstorch && cd rstorch
-cargo test               # run suite (CPU only)
-```
-
-### 4.1 Hello Tensor
 ```rust
-use rstorch::tensor::Tensor;
-let a = Tensor::of_slice(&[1., 2., 3.]).reshape(&[3, 1]);
-let b = Tensor::ones(&[3, 1]);
-let c = (&a + &b).sin();
-println!("{}", c);
-```
+use rstorch::prelude::*;
 
-### 4.2 A full training loop (linear regression)
-```rust
-use rstorch::{tensor::Tensor, nn::{Linear, Module}, optim::{SGD, Optimizer}};
-// toy data
-auto x = Tensor::randn(&[64, 10], true);
-auto y = Tensor::randn(&[64, 1], false);
-// model
-let mut model = Linear::new(10, 1);
-let mut opt = SGD::new(model.parameters(), 1e-2);
-for _epoch in 0..1000 {
-    let pred = model.forward(&x);
-    let loss = (&pred - &y).pow(2.0).mean(None);
-    opt.zero_grad();
-    loss.backward();
-    opt.step();
+fn main() -> Result<(), String> {
+    manual_seed(42);
+    let x = Tensor::randn(&[128, 2]);
+    let w = Tensor::of_slice(&[2., -3.]).reshape(&[2, 1]);
+    let y = x.matmul(&w) + 0.5;
+    let mut model = nn::Linear::new(2, 1, true);
+    let mut optimizer = optim::Adam::new(model.parameters(), 0.1);
+
+    for _ in 0..200 {
+        optimizer.zero_grad();
+        let prediction = model.apply(&x)?;
+        nn::functional::mse_loss(&prediction, &y).backward();
+        optimizer.step();
+    }
+
+    model.eval();
+    let out = no_grad(|| model.apply(&Tensor::of_slice(&[4., 1.])))?;
+    assert!((out.item() - 5.5).abs() < 0.01);
+    Ok(())
 }
 ```
-Same idioms as PyTorch: build Modules, call forward, compute loss, `backward()`, `step()`.
 
-### 4.3 GPU
-```rust
-let d = Tensor::ones(&[1024, 1024]).to("cuda");
-let e = Tensor::randn(&[1024, 1024]).to("cuda");
-let f = d.matmul(&e);
-```
-The backing data is moved with `cudaMalloc`/`cudaMemcpy`, and every op thereafter launches a CUDA kernel.
+The optimizer holds handles to the same weights used by `model.apply`. Each operation records how to propagate its output gradient to its inputs. When a weight is used twice, `backward()` adds both contributions before updating its gradient. Gradients accumulate across calls until you clear them.
 
-### 4.4 Multi-GPU
-```rust
-rstorch::distributed::init_process_group(backend="nccl", rank, world_size);
-// wrap model
-let dp = nn::DataParallel::new(model);
-let out = dp.forward(&input);
-```
-`allreduce` happens automatically in the background kernels.
+`model.eval()` changes dropout and batch normalization. Use `no_grad` separately to turn off graph construction. Graphs live as long as their outputs, so letting the loss go out of scope before `step()` allows the optimizer to reuse the underlying buffers.
 
----
+Try the three offline examples with `cargo run --release --example NAME`.
 
-## 5. Building with CUDA
-You need NVCC + a working CUDA runtime.  The `cc` build script will detect a `nvcc` compiler and build `src/csrc/cuda.cu`.  If CUDA is absent it will silently fall back to CPU-only.
+| Name | What to check |
+| --- | --- |
+| [train](examples/train.rs) | Fit the regression above with a learning-rate schedule and print the held-out prediction. |
+| [vision](examples/vision.rs) | Train a CNN on vertical and horizontal stripes and classify new noisy images. |
+| [transformer](examples/transformer.rs) | Overfit a small causal decoder on a single word and generate `abracadabra` from the first character. |
 
-```bash
-# on Linux / macOS w/ CUDA toolkit in PATH
-cargo build --features=cuda
+## Move weights between Rust and PyTorch
+
+Define the same model on each side. Python can write its state with `safetensors.torch.save_file(model.state_dict(), "model.safetensors")`. Rust loads it with `model.load("model.safetensors")?` and writes it back with `model.save("updated.safetensors")?`.
+
+The loader validates names, shapes and dtypes before loading. It accepts f32 weights and buffers, plus scalar i64 BatchNorm counters up to 2²⁴. Sequential layers use names like `0.weight`.
+
+The legacy JSON format uses positional keys and only stores flattened values. Optimizer state is separate and can be serialized with Serde using `optimizer.state_dict()`.
+
+Run the [live comparison](scripts/parity.py) to check both directions. It runs five AdamW steps in each framework on the same inputs and checks logits, loss, input gradients, parameter gradients and final weights. Python is only needed for these optional comparisons.
+
+```sh
+uv run --python 3.12 --with torch --with safetensors --with numpy scripts/parity.py
 ```
 
----
+## Coverage
 
-## 6. Testing
-Unit, integration & training-loop smoke tests:
-```bash
-cargo test -- --nocapture | cat
-```
+| Area | Implemented |
+| --- | --- |
+| Tensors | Dense CPU f32, broadcasting, batched matrix products, strided permutations, reshape, indexing, gather, split, concatenate, stack, reductions, top-k and sorting |
+| Autograd | First-order reverse mode, custom operations, explicit upstream gradients, `autograd::grad`, shared weights, `retain_grad`, `detach` and thread-local `no_grad` |
+| Layers | Linear, Sequential, Flatten, activations, Dropout, Conv2d, max/average pooling, BatchNorm1d/2d, LayerNorm, Embedding, multi-head attention, GRU and LSTM |
+| Training | Cross entropy with class indices or probability labels, BCE with logits, L1, MSE, SGD with momentum and Nesterov, Adam, AdamW, gradient clipping and StepLR |
+| Linear algebra | Single-matrix solve, inverse, determinant and Cholesky, plus a flattened L2 norm |
+| Data | Seeded mini-batches via `TensorDataset`, example-based DataLoader, distributed sampling and MNIST |
+| Parallelism | CPU matrix kernels and local worker threads. Call `sync_gradients()` explicitly after backward and before each optimizer step. See the [two-worker test](tests/integration/test_distributed.rs). |
 
----
+### Porting details
 
-## 7. License
-MIT.
+* This is a Rust API for a subset of PyTorch. It has no CUDA, Metal, mixed precision, sparse tensors, higher-order derivatives, multi-process training, TorchScript or Python pickle loader. Unsupported devices return errors during construction.
+* Rust indices use `usize`. Cross-entropy class targets are integer-valued f32 tensors. Mean-reduced losses keep the original shape `[1]`. Use `sum_all()` for a scalar or `sum_dim(-1, false)` for the last axis. Legacy `sum(-1, false)` sums the entire tensor.
+* `Tensor::clone()` shares storage and gradient identity. Use `to_vec()` for a copy or `data()` for an immutable snapshot in logical order. A transpose creates a view. Reading a non-contiguous view as a flat buffer materializes it. Matrix products can read last-two-axis transposes directly.
+* `Tensor::grad()` replaces the old public gradient field. Raw `CTensor` pointers and the native build script are gone. Use `set_requires_grad(false)` to freeze a shared leaf. Constructors and layer forwards validate inputs with `Result` where indicated. Invalid dimensions on infallible tensor operations panic.
+* Convolution and pooling use square kernels. Attention accepts matching batch dimensions and supports causal masking. Recurrent layers run forward in time and expect batch-first or unbatched sequences.
+
+## Performance and verification
+
+The [benchmark results](BENCHMARKS.md) separate matrix arithmetic, views and materialized copies. Run `cargo run --locked --release --example bench` on this checkout or `./scripts/compare.sh` to compare it with the original C++ backend. Set `RAYON_NUM_THREADS` to control the worker pool.
+
+Run `cargo test --locked` for offline checks, including the training loop above. The [test guide](tests/README.md) covers release checks, PyTorch comparisons and numerical gradient tests. The [architecture map](map.mermaid) follows the data from a mini-batch to a weight update.
+
+## License
+
+MIT

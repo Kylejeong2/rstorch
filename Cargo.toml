@@ -2,22 +2,27 @@
 name = "rstorch"
 version = "0.1.0"
 edition = "2021"
+description = "Dense CPU tensors, automatic differentiation and neural network training in Rust"
+license = "MIT"
+repository = "https://github.com/Kylejeong2/rstorch"
 
 [dependencies]
 ndarray = "0.15"
-ndarray-rand = "0.14"
+gemm = { package = "t4a-gemm", version = "0.21", default-features = false, features = ["rayon", "apple-sme"] }
+rayon = "1.10"
+rand_distr = "0.4"
+libm = "0.2"
+safetensors = "0.8"
 rand = "0.8"
-clap = { version = "4.5", features = ["derive"] }
-anyhow = "1.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 flate2 = "1.0"
-reqwest = { version = "0.11", features = ["blocking"] }
-tar = "0.4"
-zip = "0.6"
+reqwest = { version = "0.11", features = ["blocking"], optional = true }
+tar = { version = "0.4", optional = true }
+zip = { version = "0.6", default-features = false, features = ["deflate"], optional = true }
 
-[build-dependencies]
-cc = "1.0"
+[features]
+download = ["dep:reqwest", "dep:tar", "dep:zip"]
 
 # Unit tests
 [[test]]
@@ -78,5 +83,5 @@ name = "test_mnist_training"
 path = "tests/integration/test_mnist_training.rs"
 
 [[test]]
-name = "test_cuda_performance"
-path = "tests/integration/test_cuda_performance.rs" 
+name = "test_cpu_kernels"
+path = "tests/integration/test_cpu_kernels.rs"

@@ -3,5 +3,5 @@
 // Connected to: src/torchvision/transforms.rs, src/torchvision/datasets/
 // Used by: src/lib.rs, computer vision training scripts, examples
 
-pub mod transforms;
 pub mod datasets;
+pub mod transforms;

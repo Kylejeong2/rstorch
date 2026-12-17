@@ -38,7 +38,7 @@ impl Sampler for RandomSampler {
 }
 
 /**
-Turns a dataset into an iterator of mini-batches ready for training 
+Turns a dataset into an iterator of mini-batches ready for training
 */
 
 #[derive(Clone, Debug)]
@@ -49,11 +49,20 @@ pub struct DataLoader<'a> {
     cursor: usize,
 }
 
-impl<'a> DataLoader<'a> { 
+impl<'a> DataLoader<'a> {
     // <'a> is lifetime param, doesn't cost anything since it is enforced by the compiler
     /// Create a new DataLoader with a sampler.
-    pub fn new_with_sampler(dataset: &'a Dataset, batch_size: usize, sampler: Box<dyn Sampler>) -> Self {
+    pub fn new_with_sampler(
+        dataset: &'a Dataset,
+        batch_size: usize,
+        sampler: Box<dyn Sampler>,
+    ) -> Self {
+        assert!(batch_size > 0, "batch size must be positive");
         let indices = sampler.sample(dataset.len());
+        assert!(
+            indices.iter().all(|&i| i < dataset.len()),
+            "invalid sampler index"
+        );
         Self {
             dataset,
             batch_size,
@@ -72,9 +81,13 @@ impl<'a> DataLoader<'a> {
         Self::new_with_sampler(dataset, batch_size, sampler)
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.indices.is_empty()
+    }
+
     /// Number of batches this loader will produce.
     pub fn len(&self) -> usize {
-        (self.dataset.len() + self.batch_size - 1) / self.batch_size
+        self.indices.len().div_ceil(self.batch_size)
     }
 }
 
@@ -85,13 +98,24 @@ impl<'a> Iterator for DataLoader<'a> {
         if self.cursor >= self.indices.len() {
             return None;
         }
-        let end = (self.cursor + self.batch_size).min(self.indices.len());
+        let end = self
+            .cursor
+            .saturating_add(self.batch_size)
+            .min(self.indices.len());
         let batch_indices = &self.indices[self.cursor..end];
         self.cursor = end;
 
         let data: Vec<_> = batch_indices
             .iter()
-            .filter_map(|&idx| self.dataset.get(idx).cloned())
+            .map(|&idx| {
+                let mut example = self.dataset.examples[idx].clone();
+                for field in &self.dataset.fields {
+                    if let Some(transform) = &field.transform {
+                        transform(&mut example);
+                    }
+                }
+                example
+            })
             .collect();
         Some(Batch::new(data))
     }

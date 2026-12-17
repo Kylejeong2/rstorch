@@ -3,15 +3,23 @@
 // Connected to: src/utils/data/dataset.rs, src/torchvision/datasets/mnist.rs
 // Used by: src/utils/data/dataset.rs, dataset download functionality, examples
 
+#[cfg(feature = "download")]
 use reqwest::blocking::Client;
 
+#[cfg(feature = "download")]
 use std::fs::{self, File};
-use std::io::{Read, Write};
+#[cfg(feature = "download")]
+use std::io::Read;
+use std::io::Write;
+#[cfg(feature = "download")]
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+#[cfg(feature = "download")]
 use flate2::read::GzDecoder;
+#[cfg(feature = "download")]
 use tar::Archive;
+#[cfg(feature = "download")]
 use zip::ZipArchive;
 
 /// Recursively generate a JSON value containing random numbers in the range [-1, 1]
@@ -46,9 +54,14 @@ pub fn generate_random_list(shape: &[usize]) -> serde_json::Value {
 
 /// Download a remote file at `url` and write it to `save_path`.
 /// A progress bar is displayed in the terminal (simple percentage-based).
-pub fn download_from_url(url: &str, save_path: impl AsRef<Path>, chunk_size: usize) -> Result<(), Box<dyn std::error::Error>> {
+#[cfg(feature = "download")]
+pub fn download_from_url(
+    url: &str,
+    save_path: impl AsRef<Path>,
+    chunk_size: usize,
+) -> Result<(), Box<dyn std::error::Error>> {
     let client = Client::new();
-    let mut resp = client.get(url).send()?;
+    let mut resp = client.get(url).send()?.error_for_status()?;
     let total_len_opt = resp.content_length();
 
     let mut file = File::create(&save_path)?;
@@ -72,7 +85,11 @@ pub fn download_from_url(url: &str, save_path: impl AsRef<Path>, chunk_size: usi
 
 /// Extract a compressed archive (tar, tar.gz, zip) into `dirpath`.
 /// `.gz` files that are *not* tar archives are simply moved to the target directory.
-pub fn extract_to_dir(filename: impl AsRef<Path>, dirpath: impl AsRef<Path>) -> Result<PathBuf, Box<dyn std::error::Error>> {
+#[cfg(feature = "download")]
+pub fn extract_to_dir(
+    filename: impl AsRef<Path>,
+    dirpath: impl AsRef<Path>,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let filename = filename.as_ref();
     let dirpath = dirpath.as_ref();
 
@@ -100,7 +117,12 @@ pub fn extract_to_dir(filename: impl AsRef<Path>, dirpath: impl AsRef<Path>) -> 
         }
         let dest = dirpath.join(filename.file_name().unwrap());
         fs::rename(filename, &dest)?;
-        println!(" | NOTE: gzip files are not extracted, moved to {}", dest.display());
+        println!(
+            " | NOTE: gzip files are not extracted, moved to {}",
+            dest.display()
+        );
+    } else {
+        return Err("unsupported archive format".into());
     }
 
     println!(" | Done !");
@@ -109,12 +131,27 @@ pub fn extract_to_dir(filename: impl AsRef<Path>, dirpath: impl AsRef<Path>) -> 
 
 /// Display a rudimentary progress bar similar to the Python version.
 /// `current_index`/`max_index` are expected to be in bytes for downloads.
-pub fn progress_bar(current_index: u64, max_index: u64, prefix: Option<&str>, suffix: Option<&str>, start_time: Option<Instant>) {
-    let percentage = if max_index == 0 { 0 } else { (current_index * 100 / max_index) as u64 };
+pub fn progress_bar(
+    current_index: u64,
+    max_index: u64,
+    prefix: Option<&str>,
+    suffix: Option<&str>,
+    start_time: Option<Instant>,
+) {
+    let percentage = if max_index == 0 {
+        0
+    } else {
+        (u128::from(current_index) * 100 / u128::from(max_index)).min(100) as u64
+    };
     let filled = (percentage / 2) as usize;
     let loading_bar = format!("[{}{}]", "=".repeat(filled), " ".repeat(50 - filled));
 
-    let mut display = format!("\r{}{:3}% | {}", prefix.unwrap_or(""), percentage, loading_bar);
+    let mut display = format!(
+        "\r{}{:3}% | {}",
+        prefix.unwrap_or(""),
+        percentage,
+        loading_bar
+    );
 
     if let Some(suf) = suffix {
         display.push_str(&format!(" | {}", suf));

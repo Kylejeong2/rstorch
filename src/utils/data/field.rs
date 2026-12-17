@@ -4,15 +4,18 @@
 // Used by: src/utils/data/dataset.rs, dataset processing pipelines
 
 use super::example::Example;
-use std::fmt;
+use std::{fmt, sync::Arc};
+
+type Transform = Arc<dyn Fn(&mut Example) + Send + Sync>;
 
 /// Metadata about a single field of an `Example` (similar to torchtext `Field`).
 /// Currently only stores a name and dtype string.
+#[derive(Clone)]
 pub struct Field {
     pub name: String,
     pub dtype: String,
     // Optionally a transform function applied to the field.
-    pub transform: Option<Box<dyn Fn(&mut Example)>>,
+    pub transform: Option<Transform>,
 }
 
 impl fmt::Debug for Field {
@@ -24,13 +27,3 @@ impl fmt::Debug for Field {
             .finish()
     }
 }
-
-impl Clone for Field {
-    fn clone(&self) -> Self {
-        Self {
-            name: self.name.clone(),
-            dtype: self.dtype.clone(),
-            transform: None, // Cannot clone function pointers
-        }
-    }
-} 

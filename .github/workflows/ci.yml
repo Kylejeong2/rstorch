@@ -1,0 +1,22 @@
+name: Rust
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal --component rustfmt,clippy
+      - run: cargo +stable fmt --all --check
+      - run: cargo +stable clippy --locked --all-features --all-targets -- -D warnings
+      - run: cargo +stable test --locked
+      - run: cargo +stable test --locked --release --all-features
+      - run: cargo +stable doc --locked --all-features --no-deps
+        env:
+          RUSTDOCFLAGS: -D warnings

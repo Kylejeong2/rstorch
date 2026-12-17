@@ -1,6 +1,143 @@
-// Automatic differentiation module - provides gradient computation for backpropagation
-// This module implements automatic differentiation for computing gradients during training
-// Connected to: src/tensor.rs (GradFn trait implementation), src/nn/ (neural network backward passes)
-// Used by: Training loops, optimizer updates, and any code requiring gradient computation
-
+//! Reverse-mode automatic differentiation. A graph lives as long as its outputs.
+//! Gradients accumulate on leaves between calls to `backward` and `zero_grad`.
 pub mod functions;
+
+use crate::Tensor;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+
+thread_local! { static TRACKING: Cell<bool> = const { Cell::new(true) }; }
+
+pub fn is_grad_enabled() -> bool {
+    TRACKING.get()
+}
+
+fn run<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            TRACKING.set(self.0);
+        }
+    }
+    let _guard = Restore(TRACKING.replace(enabled));
+    f()
+}
+
+/// Disable graph construction on this thread for the duration of the closure.
+pub fn no_grad<T>(f: impl FnOnce() -> T) -> T {
+    run(false, f)
+}
+
+/// Re-enable graph construction within a `no_grad` closure.
+pub fn with_grad<T>(f: impl FnOnce() -> T) -> T {
+    run(true, f)
+}
+
+type Backward = dyn Fn(&[f32]) -> Vec<Vec<f32>> + Send + Sync;
+
+pub(crate) struct Node {
+    pub parents: Vec<Option<Tensor>>,
+    pub backward: Box<Backward>,
+}
+
+impl Node {
+    pub fn record(
+        parents: &[&Tensor],
+        backward: impl Fn(&[f32]) -> Vec<Vec<f32>> + Send + Sync + 'static,
+    ) -> Option<Self> {
+        (is_grad_enabled() && parents.iter().any(|t| t.requires_grad())).then(|| Self {
+            parents: parents
+                .iter()
+                .map(|t| t.requires_grad().then(|| (*t).clone()))
+                .collect(),
+            backward: Box::new(backward),
+        })
+    }
+}
+
+pub(crate) fn accumulate(dst: &mut [f32], src: &[f32]) {
+    assert_eq!(dst.len(), src.len());
+    for (a, b) in dst.iter_mut().zip(src) {
+        *a += b;
+    }
+}
+
+/// Compute first-order vector-Jacobian products without touching any .grad()
+/// buffers. Inputs may include intermediate nodes. An unused input returns None.
+pub fn grad(
+    output: &Tensor,
+    inputs: &[&Tensor],
+    grad_output: Option<&Tensor>,
+) -> Vec<Option<Tensor>> {
+    let seed = if let Some(g) = grad_output {
+        assert_eq!(output.shape(), g.shape(), "gradient shape mismatch");
+        g.to_vec()
+    } else {
+        assert_eq!(output.numel, 1, "non-scalar outputs need grad_output");
+        vec![1.]
+    };
+    let mut values: HashMap<_, _> = inputs
+        .iter()
+        .map(|t| {
+            assert!(t.requires_grad(), "input does not track gradients");
+            (t.id(), None)
+        })
+        .collect();
+    traverse(output, seed, |t, g| {
+        if let Some(slot) = values.get_mut(&t.id()) {
+            *slot = Some(Tensor::from_vec(g, t.shape()).expect("invalid gradient shape"));
+        }
+    });
+    inputs.iter().map(|t| values[&t.id()].clone()).collect()
+}
+
+pub(crate) fn backward(root: &Tensor, seed: Vec<f32>) {
+    traverse(root, seed, |t, g| {
+        if t.is_leaf() || t.retains_grad() {
+            t.accumulate_grad(g);
+        }
+    });
+}
+
+fn traverse(root: &Tensor, seed: Vec<f32>, mut visit: impl FnMut(&Tensor, Vec<f32>)) {
+    assert!(
+        root.requires_grad(),
+        "backward requires a tensor that tracks gradients"
+    );
+    // Iterative postorder handles deep graphs and repeated edges such as x * x.
+    let mut order = Vec::new();
+    let mut visited = HashSet::new();
+    let mut stack = vec![(root, false)];
+    while let Some((t, expanded)) = stack.pop() {
+        if expanded {
+            order.push(t);
+        } else if visited.insert(t.id()) {
+            stack.push((t, true));
+            if let Some(node) = &t.node {
+                stack.extend(node.parents.iter().flatten().map(|p| (p, false)));
+            }
+        }
+    }
+
+    let mut pending = HashMap::from([(root.id(), seed)]);
+    for t in order.into_iter().rev() {
+        let grad = pending.remove(&t.id()).expect("missing upstream gradient");
+        if let Some(node) = &t.node {
+            let grads = (node.backward)(&grad);
+            assert_eq!(
+                grads.len(),
+                node.parents.len(),
+                "wrong number of input gradients"
+            );
+            for (parent, g) in node.parents.iter().zip(grads) {
+                let Some(parent) = parent else { continue };
+                assert_eq!(g.len(), parent.numel, "wrong input gradient size");
+                pending
+                    .entry(parent.id())
+                    .and_modify(|sum| accumulate(sum, &g))
+                    .or_insert(g);
+            }
+        }
+        visit(t, grad);
+    }
+}

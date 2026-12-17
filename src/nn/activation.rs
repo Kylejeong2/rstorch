@@ -1,83 +1,69 @@
-// Activation function implementations - provides various non-linear activation functions for neural networks
-// This file implements activation functions like Sigmoid, ReLU, Softmax as neural network modules
-// Connected to: src/tensor.rs (activation operations), src/nn/module.rs (Module trait)
-// Used by: Neural network layers to add non-linearity between linear transformations
-
-use crate::tensor::Tensor;
-use crate::nn::module::{Module, ModuleBase};
+use super::{functional, Module};
+use crate::Tensor;
 use std::fmt;
 
-pub trait Activation: Module {
-}
+pub trait Activation: Module {}
 
-pub struct Sigmoid { //maps values to 0-1
-    base: ModuleBase,
-}
-
-impl Sigmoid {
-    pub fn new() -> Self {
-        Self {
-            base: ModuleBase::new(),
+macro_rules! activation {
+    ($name:ident, $method:ident) => {
+        pub struct $name {
+            training: bool,
         }
-    }
-}
 
-impl Default for Sigmoid {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl fmt::Display for Sigmoid {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "Sigmoid()")
-    }
-}
-
-impl Module for Sigmoid {
-    fn forward(&self, inputs: &[&Tensor]) -> Result<Tensor, String> {
-        if inputs.len() != 1 {
-            return Err("Sigmoid expects exactly one input".to_string());
+        impl $name {
+            pub fn new() -> Self {
+                Self { training: true }
+            }
         }
-        Ok(inputs[0].sigmoid())
-    }
-    
-    fn parameters(&self) -> Vec<&dyn crate::nn::module::Parameter> {
-        self.base.parameters()
-    }
-    
-    fn parameters_mut(&mut self) -> Vec<&mut dyn crate::nn::module::Parameter> {
-        self.base.parameters_mut()
-    }
-    
-    fn modules(&self) -> Vec<&dyn Module> {
-        self.base.modules()
-    }
-    
-    fn modules_mut(&mut self) -> Vec<&mut dyn Module> {
-        self.base.modules_mut()
-    }
-    
-    fn is_training(&self) -> bool {
-        self.base.is_training()
-    }
-    
-    fn set_training(&mut self, training: bool) {
-        self.base.set_training(training);
-    }
+
+        impl Default for $name {
+            fn default() -> Self {
+                Self::new()
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}()", stringify!($name))
+            }
+        }
+
+        impl Module for $name {
+            fn forward(&self, inputs: &[&Tensor]) -> Result<Tensor, String> {
+                let [x] = inputs else {
+                    return Err(format!("{} expects exactly one input", stringify!($name)));
+                };
+                Ok(x.$method())
+            }
+
+            fn is_training(&self) -> bool {
+                self.training
+            }
+
+            fn set_training(&mut self, training: bool) {
+                self.training = training;
+            }
+        }
+
+        impl Activation for $name {}
+    };
 }
 
-impl Activation for Sigmoid {}
+activation!(ReLU, relu);
+activation!(Sigmoid, sigmoid);
+activation!(Tanh, tanh);
+activation!(GELU, gelu);
+activation!(SiLU, silu);
 
 pub struct Softmax {
-    base: ModuleBase,
+    training: bool,
     dim: i32,
 }
 
 impl Softmax {
     pub fn new(dim: i32) -> Self {
         Self {
-            base: ModuleBase::new(),
+            training: true,
             dim,
         }
     }
@@ -91,94 +77,68 @@ impl fmt::Display for Softmax {
 
 impl Module for Softmax {
     fn forward(&self, inputs: &[&Tensor]) -> Result<Tensor, String> {
-        if inputs.len() != 1 {
-            return Err("Softmax expects exactly one input".to_string());
+        let [input] = inputs else {
+            return Err("Softmax expects exactly one input".into());
+        };
+        let rank = input.ndim.max(1) as i32;
+        if !(-rank..rank).contains(&self.dim) {
+            return Err("Softmax dimension out of range".into());
         }
-        Ok(inputs[0].softmax(self.dim))
+        Ok(input.softmax(self.dim))
     }
-    
-    fn parameters(&self) -> Vec<&dyn crate::nn::module::Parameter> {
-        self.base.parameters()
-    }
-    
-    fn parameters_mut(&mut self) -> Vec<&mut dyn crate::nn::module::Parameter> {
-        self.base.parameters_mut()
-    }
-    
-    fn modules(&self) -> Vec<&dyn Module> {
-        self.base.modules()
-    }
-    
-    fn modules_mut(&mut self) -> Vec<&mut dyn Module> {
-        self.base.modules_mut()
-    }
-    
+
     fn is_training(&self) -> bool {
-        self.base.is_training()
+        self.training
     }
-    
+
     fn set_training(&mut self, training: bool) {
-        self.base.set_training(training);
+        self.training = training;
     }
 }
 
 impl Activation for Softmax {}
 
-pub struct ReLU {
-    base: ModuleBase,
+/// Randomly zero elements during training, scaling kept values by `1/(1-p)`.
+pub struct Dropout {
+    p: f32,
+    training: bool,
 }
 
-impl ReLU {
-    pub fn new() -> Self {
-        Self {
-            base: ModuleBase::new(),
-        }
+impl Dropout {
+    pub fn new(p: f32) -> Self {
+        assert!(
+            (0.0..=1.0).contains(&p),
+            "dropout probability must be in [0, 1]"
+        );
+        Self { p, training: true }
     }
 }
 
-impl Default for ReLU {
+impl Default for Dropout {
     fn default() -> Self {
-        Self::new()
+        Self::new(0.5)
     }
 }
 
-impl fmt::Display for ReLU {
+impl fmt::Display for Dropout {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "ReLU()")
+        write!(f, "Dropout(p={})", self.p)
     }
 }
 
-impl Module for ReLU {
+impl Module for Dropout {
     fn forward(&self, inputs: &[&Tensor]) -> Result<Tensor, String> {
-        if inputs.len() != 1 {
-            return Err("ReLU expects exactly one input".to_string());
-        }
-        Ok(inputs[0].relu())
+        let [input] = inputs else {
+            return Err("Dropout expects exactly one input".into());
+        };
+        Ok(functional::dropout(input, self.p, self.training))
     }
-    
-    fn parameters(&self) -> Vec<&dyn crate::nn::module::Parameter> {
-        self.base.parameters()
-    }
-    
-    fn parameters_mut(&mut self) -> Vec<&mut dyn crate::nn::module::Parameter> {
-        self.base.parameters_mut()
-    }
-    
-    fn modules(&self) -> Vec<&dyn Module> {
-        self.base.modules()
-    }
-    
-    fn modules_mut(&mut self) -> Vec<&mut dyn Module> {
-        self.base.modules_mut()
-    }
-    
+
     fn is_training(&self) -> bool {
-        self.base.is_training()
+        self.training
     }
-    
+
     fn set_training(&mut self, training: bool) {
-        self.base.set_training(training);
+        self.training = training;
     }
 }
-
-impl Activation for ReLU {}

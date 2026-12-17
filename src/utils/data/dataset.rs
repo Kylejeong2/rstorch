@@ -3,11 +3,14 @@
 // Connected to: src/utils/data/example.rs, src/utils/data/field.rs, src/utils/functions.rs
 // Used by: src/utils/data/dataloader.rs, src/utils/data/distributed.rs, src/torchvision/datasets/
 
+#[cfg(feature = "download")]
 use std::fs;
+#[cfg(feature = "download")]
 use std::path::{Path, PathBuf};
 
 use super::example::Example;
 use super::field::Field;
+#[cfg(feature = "download")]
 use crate::utils::functions::{download_from_url, extract_to_dir};
 
 /// Represents a collection of `Example`s along with field metadata.
@@ -30,6 +33,10 @@ impl Dataset {
     /// Total number of examples.
     pub fn len(&self) -> usize {
         self.examples.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.examples.is_empty()
     }
 
     /// Indexing helper (immutable).
@@ -55,53 +62,50 @@ impl Dataset {
         train_ratio: f32,
         valid_ratio: f32,
     ) -> (Dataset, Dataset, Dataset) {
+        assert!(train_ratio >= 0. && valid_ratio >= 0. && train_ratio + valid_ratio <= 1.);
         let total = examples.len();
         let train_end = (total as f32 * train_ratio) as usize;
         let valid_end = train_end + (total as f32 * valid_ratio) as usize;
 
-        let train = examples[..train_end].to_vec();
-        let valid = examples[train_end..valid_end].to_vec();
-        let test = examples[valid_end..].to_vec();
-
+        let mut train = examples;
+        let test = train.split_off(valid_end.min(total));
+        let valid = train.split_off(train_end.min(train.len()));
         (
-            Dataset::new(train.clone(), fields.clone()),
-            Dataset::new(valid.clone(), fields.clone()),
+            Dataset::new(train, fields.clone()),
+            Dataset::new(valid, fields.clone()),
             Dataset::new(test, fields),
         )
     }
 
-    /// Download & extract helper 
-    ///
-    /// * `urls`: list of remote archives
-    /// * `root`: destination directory
-    /// * `dirname`: dataset subfolder inside `root`
-    /// * `name`: final extracted directory name
-    pub fn download(urls: &[&str], root: &str, dirname: &str, name: &str) -> std::io::Result<PathBuf> {
-        let path_dirname = Path::new(root).join(dirname);
-        let path_name = path_dirname.join(name);
-
-        if !path_dirname.exists() {
-            fs::create_dir_all(&path_dirname)?;
-            for url in urls {
-                let filename = Path::new(url)
-                    .file_name()
-                    .expect("url has no filename")
-                    .to_string_lossy()
-                    .to_string();
-                let zpath = path_dirname.join(&filename);
-                if !zpath.exists() {
-                    println!("Download {} from {} to {}", filename, url, zpath.display());
-                    // silent unwrap for chunk_size, we use default 1 MiB blocks
-                    if let Err(e) = download_from_url(url, &zpath, 1_048_576) {
-                        eprintln!("download error: {}", e);
-                    }
-                }
-                if let Err(e) = extract_to_dir(&zpath, &path_name) {
-                    eprintln!("extract error: {}", e);
-                }
+    /// Cache complete downloads. A failed download must not poison retries.
+    #[cfg(feature = "download")]
+    pub fn download(
+        urls: &[&str],
+        root: &str,
+        dirname: &str,
+        name: &str,
+    ) -> std::io::Result<PathBuf> {
+        use std::io::Error;
+        let dir = Path::new(root).join(dirname);
+        let dest = dir.join(name);
+        fs::create_dir_all(&dest)?;
+        for url in urls {
+            let url = reqwest::Url::parse(url).map_err(Error::other)?;
+            let filename = Path::new(url.path())
+                .file_name()
+                .ok_or_else(|| Error::other("missing filename"))?;
+            if dest.join(filename).is_file() {
+                continue;
             }
+            let archive = dir.join(filename);
+            if !archive.is_file() {
+                let temp = archive.with_extension("part");
+                download_from_url(url.as_str(), &temp, 1 << 20)
+                    .map_err(|e| Error::other(e.to_string()))?;
+                fs::rename(&temp, &archive)?;
+            }
+            extract_to_dir(&archive, &dest).map_err(|e| Error::other(e.to_string()))?;
         }
-
-        Ok(path_name)
+        Ok(dest)
     }
 }
