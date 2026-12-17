@@ -13,11 +13,12 @@
 //! ```
 use crate::{
     amp::{autocast, Precision},
+    device::{Op, Storage},
     nn::Module,
     no_grad, Device, Tensor,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fmt,
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{
@@ -90,8 +91,10 @@ impl fmt::Display for Error {
             }
             Self::Busy => "inference concurrency limit reached",
             Self::Model(message) => return write!(f, "model execution failed: {message}"),
-            Self::InvalidOutput => "model returned unexpected shape, device or non-finite output",
-            Self::Unhealthy => "model panicked during inference, reload a healthy model",
+            Self::InvalidOutput => {
+                "non-finite model state or invalid output shape, device or values"
+            }
+            Self::Unhealthy => "model panicked during preparation or inference",
         })
     }
 }
@@ -104,6 +107,16 @@ struct Snapshot {
 
 impl Snapshot {
     fn prepare(
+        model: impl Module + Send + Sync + 'static,
+        config: &SessionConfig,
+        width: usize,
+    ) -> Result<Arc<Self>, Error> {
+        // eval and state traversal can also execute user-defined module code.
+        catch_unwind(AssertUnwindSafe(|| Self::stage(model, config, width)))
+            .map_err(|_| Error::Unhealthy)?
+    }
+
+    fn stage(
         mut model: impl Module + Send + Sync + 'static,
         config: &SessionConfig,
         width: usize,
@@ -116,13 +129,27 @@ impl Snapshot {
         // Fresh leaves keep model updates through pre-existing optimizer
         // handles from changing live requests. Share immutable backing data.
         let mut tensors = HashMap::new();
+        let mut flags = HashMap::<Device, Storage>::new();
         let mut freeze = |t: &mut Tensor| -> Result<(), Error> {
             let id = t.id();
             if let std::collections::hash_map::Entry::Vacant(entry) = tensors.entry(id) {
-                let storage = t
-                    .logical_storage()
-                    .on(config.device)
-                    .map_err(Error::Model)?;
+                // Warm-up may touch only a subset of the weights, e.g. row 0
+                // of an embedding. Check the exact snapshot being published.
+                let storage = t.logical_storage();
+                if storage.device() == Device::Cpu {
+                    if storage.host().iter().any(|x| !x.is_finite()) {
+                        return Err(Error::InvalidOutput);
+                    }
+                } else if storage.len() > 0 {
+                    // IEEE 0 * x produces NaN for infinity and NaN. Read
+                    // back one flag per GPU after traversing the whole model.
+                    let flag = storage.scalar(Op::Mul, 0.).sum(1, storage.len(), 1);
+                    flags
+                        .entry(storage.device())
+                        .and_modify(|total| *total = total.binary(&flag, Op::Add))
+                        .or_insert(flag);
+                }
+                let storage = storage.on(config.device).map_err(Error::Model)?;
                 entry.insert(Tensor::from_storage(storage, t.shape(), None));
             }
             *t = tensors[&id].clone();
@@ -133,6 +160,26 @@ impl Snapshot {
         }
         for buffer in model.buffers_mut() {
             freeze(buffer)?;
+        }
+        if flags.values().any(|flag| !flag.host()[0].is_finite()) {
+            return Err(Error::InvalidOutput);
+        }
+        // A custom module can expose a parameter or buffer through immutable
+        // traversal yet omit it from its mutable counterpart. Such a handle
+        // could still be changed by the caller after publication.
+        let frozen: HashSet<_> = tensors.values().map(Tensor::id).collect();
+        let registered = model
+            .parameters()
+            .into_iter()
+            .map(|p| p.data())
+            .chain(model.named_parameters().into_iter().map(|(_, p)| p.data()))
+            .chain(model.named_buffers().into_iter().map(|(_, t)| t));
+        for tensor in registered {
+            if !frozen.contains(&tensor.id()) {
+                return Err(Error::Model(
+                    "all registered parameters and buffers must be exposed by parameters_mut and buffers_mut".into(),
+                ));
+            }
         }
         let snapshot = Arc::new(Self {
             model: Box::new(model),
@@ -187,7 +234,9 @@ pub struct Session {
 }
 
 impl Session {
-    /// Warm up the model with one zero-valued example before accepting requests.
+    /// Validate all registered parameters and buffers and warm up the model
+    /// with one zero-valued example. Custom modules must expose their state
+    /// through both immutable and mutable traversal.
     pub fn new(
         model: impl Module + Send + Sync + 'static,
         config: SessionConfig,

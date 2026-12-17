@@ -149,6 +149,7 @@ fn threaded_cpu_inference() {
 #[ignore = "requires CUDA"]
 fn threaded_cuda_inference() {
     shared_inference(Device::Cuda);
+    check_embedding_rows(Device::Cuda);
 }
 
 #[cfg(all(feature = "metal", target_os = "macos"))]
@@ -156,6 +157,7 @@ fn threaded_cuda_inference() {
 #[ignore = "requires Metal"]
 fn threaded_metal_inference() {
     shared_inference(Device::Metal);
+    check_embedding_rows(Device::Metal);
 }
 
 #[test]
@@ -176,4 +178,112 @@ fn bounded_checkpoint_reload_preserves_last_good_model() {
     nn::checkpoint::load_bytes(&mut candidate, &bytes, true).unwrap();
     session.reload(candidate).unwrap();
     assert_eq!(session.predict(&[2., 1.]).unwrap(), [15.]);
+}
+
+#[test]
+fn reload_checks_embedding_rows_even_when_warmup_never_reads_them() {
+    check_embedding_rows(Device::Cpu);
+}
+
+fn check_embedding_rows(device: Device) {
+    use safetensors::{tensor::TensorView, Dtype};
+    let model = nn::Embedding::new(2, 1);
+    model.weight.data().set_data(vec![2., 3.]).unwrap();
+    let mut cfg = SessionConfig::new(&[], &[1], 2, 1);
+    cfg.device = device;
+    let session = Session::new(model, cfg).unwrap();
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let data = [4., bad].map(f32::to_le_bytes).concat();
+        let view = TensorView::new(Dtype::F32, vec![2, 1], &data).unwrap();
+        let bytes = safetensors::serialize([("weight", view)], None).unwrap();
+        let mut candidate = nn::Embedding::new(2, 1);
+        nn::checkpoint::load_bytes(&mut candidate, &bytes, false).unwrap();
+        candidate.to(device).unwrap();
+        assert_eq!(session.reload(candidate), Err(Error::InvalidOutput));
+        assert_eq!(session.predict(&[0., 1.]).unwrap(), [2., 3.]);
+    }
+}
+
+#[derive(PartialEq)]
+enum Registration {
+    Complete,
+    MissingParameter,
+    MissingBuffer,
+    PanicOnEval,
+}
+
+struct Custom {
+    layer: nn::Linear,
+    scale: Tensor,
+    registration: Registration,
+}
+
+impl std::fmt::Display for Custom {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Custom")
+    }
+}
+
+impl Module for Custom {
+    fn forward(&self, inputs: &[&Tensor]) -> Result<Tensor, String> {
+        Ok(self.layer.forward(inputs)?.scalar_mul(self.scale.item()))
+    }
+    fn parameters(&self) -> Vec<&dyn Parameter> {
+        self.layer.parameters()
+    }
+    fn parameters_mut(&mut self) -> Vec<&mut dyn Parameter> {
+        if self.registration == Registration::MissingParameter {
+            vec![]
+        } else {
+            self.layer.parameters_mut()
+        }
+    }
+    fn named_buffers(&self) -> Vec<(String, &Tensor)> {
+        vec![("scale".into(), &self.scale)]
+    }
+    fn buffers_mut(&mut self) -> Vec<&mut Tensor> {
+        if self.registration == Registration::MissingBuffer {
+            vec![]
+        } else {
+            vec![&mut self.scale]
+        }
+    }
+    fn is_training(&self) -> bool {
+        self.layer.is_training()
+    }
+    fn set_training(&mut self, training: bool) {
+        assert!(
+            self.registration != Registration::PanicOnEval,
+            "broken eval"
+        );
+        self.layer.set_training(training);
+    }
+}
+
+#[test]
+fn incomplete_or_panicking_candidate_never_replaces_frozen_state() {
+    let shared = Tensor::scalar(2.);
+    let candidate = |registration| Custom {
+        layer: layer(1.),
+        scale: shared.clone(),
+        registration,
+    };
+    let session = Session::new(candidate(Registration::Complete), config()).unwrap();
+    shared.set_data(vec![4.]).unwrap();
+    for registration in [Registration::MissingParameter, Registration::MissingBuffer] {
+        assert!(matches!(
+            session.reload(candidate(registration)),
+            Err(Error::Model(_))
+        ));
+    }
+    assert_eq!(
+        session.reload(candidate(Registration::PanicOnEval)),
+        Err(Error::Unhealthy)
+    );
+    shared.set_data(vec![f32::NAN]).unwrap();
+    assert_eq!(
+        session.reload(candidate(Registration::Complete)),
+        Err(Error::InvalidOutput)
+    );
+    assert_eq!(session.predict(&[1., 2.]).unwrap(), [6.]);
 }

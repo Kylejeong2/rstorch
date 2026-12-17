@@ -389,7 +389,7 @@ impl Tensor {
             return Err("only leaf tensors can be updated".into());
         }
         let physical = if self.axes.is_some() {
-            let raw = indexing::permute(&data.host(), self.shape(), &self.inverse_axes());
+            let raw = self.physical_values(&data.host()).into_owned();
             Storage::upload(self.device_type(), raw)?
         } else {
             data.on(self.device_type())?
@@ -405,7 +405,7 @@ impl Tensor {
         if let Some(order) = &self.axes {
             let mut values = indexing::permute(&data.host(), &self.physical_shape(), order);
             f(&mut values);
-            let raw = indexing::permute(&values, self.shape(), &self.inverse_axes());
+            let raw = self.physical_values(&values).into_owned();
             *data = Storage::upload(self.device_type(), raw).unwrap();
         } else if let Storage::Cpu(host) = &mut *data {
             f(Arc::make_mut(host).as_mut_slice());
@@ -421,6 +421,19 @@ impl Tensor {
     pub(crate) fn id(&self) -> usize {
         Arc::as_ptr(&self.inner) as usize
     }
+    /// Unlike the autograd ID this is shared by detached views.
+    pub(crate) fn storage_id(&self) -> usize {
+        Arc::as_ptr(&self.storage) as usize
+    }
+
+    pub(crate) fn physical_values<'a>(&self, values: &'a [f32]) -> std::borrow::Cow<'a, [f32]> {
+        if self.axes.is_some() {
+            indexing::permute(values, self.shape(), &self.inverse_axes()).into()
+        } else {
+            values.into()
+        }
+    }
+
     pub fn with_grad(mut self) -> Self {
         self.requires_grad = true;
         self.frozen.store(false, Ordering::Release);

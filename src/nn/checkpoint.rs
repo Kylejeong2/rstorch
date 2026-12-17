@@ -7,7 +7,12 @@ use super::Module;
 use crate::Tensor;
 use half::{bf16, f16};
 use safetensors::{Dtype, SafeTensors, View};
-use std::{borrow::Cow, collections::BTreeMap, io, path::Path};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap},
+    io,
+    path::Path,
+};
 
 const MAX_EXACT_COUNTER: i64 = 1 << 24;
 
@@ -136,6 +141,7 @@ pub fn load_cast(model: &mut (impl Module + ?Sized), path: impl AsRef<Path>) -> 
 /// Load a SafeTensors checkpoint from an already bounded byte slice.
 /// Accept half precision weights when `allow_cast` is set. All names, shapes,
 /// dtypes and device allocations are checked before updating any parameters.
+/// Tensors sharing storage must agree after decoding and undoing permutations.
 pub fn load_bytes(
     model: &mut (impl Module + ?Sized),
     bytes: &[u8],
@@ -160,6 +166,7 @@ fn load_weights(model: &(impl Module + ?Sized), bytes: &[u8], allow_cast: bool) 
     }
 
     // Validate the complete checkpoint before changing the first parameter.
+    let mut destinations = HashMap::<usize, (&str, Vec<&str>)>::new();
     for (name, weight) in &weights {
         if !weight.tensor.is_leaf() {
             return Err(invalid(format!("cannot load into non-leaf tensor {name}")));
@@ -187,13 +194,16 @@ fn load_weights(model: &(impl Module + ?Sized), bytes: &[u8], allow_cast: bool) 
                 return Err(invalid("BatchNorm counter outside exact f32 range"));
             }
         }
+        destinations
+            .entry(weight.tensor.storage_id())
+            .and_modify(|(_, aliases)| aliases.push(name))
+            .or_insert((name, Vec::new()));
     }
 
-    let mut updates = Vec::with_capacity(weights.len());
-    for (name, weight) in &weights {
+    let decode = |name: &str| -> io::Result<Vec<f32>> {
         let tensor = file.tensor(name).map_err(invalid)?;
         let data = tensor.data();
-        let values = match tensor.dtype() {
+        Ok(match tensor.dtype() {
             Dtype::F32 => data
                 .as_chunks::<4>()
                 .0
@@ -214,7 +224,30 @@ fn load_weights(model: &(impl Module + ?Sized), bytes: &[u8], allow_cast: bool) 
                 .collect(),
             Dtype::I64 => vec![i64::from_le_bytes(data.try_into().map_err(invalid)?) as f32],
             _ => unreachable!("validated checkpoint dtype"),
-        };
+        })
+    };
+    let mut updates = Vec::with_capacity(destinations.len());
+    for (name, aliases) in destinations.into_values() {
+        let weight = &weights[name];
+        let values = decode(name)?;
+        if !aliases.is_empty() {
+            // Tied leaves may have different logical layouts. Compare the
+            // f32 bits each view would write, including signed zero and NaNs.
+            let physical = weight.tensor.physical_values(&values);
+            for alias in aliases {
+                let other = decode(alias)?;
+                let other = weights[alias].tensor.physical_values(&other);
+                if !physical
+                    .iter()
+                    .map(|v| v.to_bits())
+                    .eq(other.iter().map(|v| v.to_bits()))
+                {
+                    return Err(invalid(format!(
+                        "conflicting values for shared storage: {name} and {alias}"
+                    )));
+                }
+            }
+        }
         updates.push(
             weight
                 .tensor

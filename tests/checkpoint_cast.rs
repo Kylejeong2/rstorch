@@ -132,3 +132,56 @@ fn batch_norm_counter_remains_an_exact_i64() {
     assert_eq!(model.num_batches_tracked.item(), 65537.);
     fs::remove_file(path).unwrap();
 }
+
+#[test]
+fn tied_leaves_must_agree_in_physical_order_before_any_update() {
+    use rstorch::nn::{checkpoint::load_bytes, Sequential};
+
+    let first = Linear::new(2, 2, true);
+    let shared = first.weight.data().clone();
+    let mut second = Linear::new(2, 2, false);
+    *second.weight.data_mut() = shared.clone();
+    let mut third = Linear::new(2, 2, false);
+    *third.weight.data_mut() = shared.transpose().detach();
+    let mut model = Sequential::new().add(first).add(second).add(third);
+    let before = model.state_dict();
+
+    let original = [0., 2., 3., 4.];
+    let transposed = [0., 3., 2., 4.];
+    let checkpoint = |copy: [f32; 4], view: [f32; 4]| {
+        let raw = original.map(f32::to_le_bytes).concat();
+        let half = copy.map(|x| half::f16::from_f32(x).to_le_bytes()).concat();
+        let view = view.map(f32::to_le_bytes).concat();
+        let state = [
+            (
+                "0.bias",
+                TensorView::new(Dtype::F32, vec![2], &[0; 8]).unwrap(),
+            ),
+            (
+                "0.weight",
+                TensorView::new(Dtype::F32, vec![2, 2], &raw).unwrap(),
+            ),
+            (
+                "1.weight",
+                TensorView::new(Dtype::F16, vec![2, 2], &half).unwrap(),
+            ),
+            (
+                "2.weight",
+                TensorView::new(Dtype::F32, vec![2, 2], &view).unwrap(),
+            ),
+        ];
+        safetensors::serialize(state, None).unwrap()
+    };
+
+    for bytes in [
+        checkpoint([-0., 2., 3., 4.], transposed),
+        checkpoint(original, original),
+    ] {
+        let error = load_bytes(&mut model, &bytes, true).unwrap_err();
+        assert!(error.to_string().contains("shared storage"));
+        assert_eq!(model.state_dict(), before);
+    }
+    load_bytes(&mut model, &checkpoint(original, transposed), true).unwrap();
+    assert_eq!(shared.to_vec(), original);
+    assert_eq!(model.parameters()[3].data().to_vec(), transposed);
+}
