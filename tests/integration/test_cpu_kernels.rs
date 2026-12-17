@@ -116,3 +116,43 @@ fn parallel_products_preserve_row_offsets_and_transposed_gradients() {
         }
     }
 }
+
+#[test]
+fn matrix_panels_tail_stripes_and_strided_fallbacks() {
+    // Sparse selection of matrix shapes covers 16 x 64 tiles, depth panel
+    // remainders, uneven worker stripes and one-element tails on each axis.
+    for (m, k, n) in [
+        (16, 512, 64),
+        (32, 784, 128),
+        (48, 1552, 192),
+        (144, 1040, 256),
+        (49, 512, 128),
+        (48, 513, 128),
+        (48, 512, 129),
+    ] {
+        let values = |len: usize, step: usize| {
+            (0..len)
+                .map(|i| (((i * step + i / 5) % 29) as f32 - 14.) / 16.)
+                .collect()
+        };
+        let a = Tensor::from_vec(values(m * k, 7), &[m, k]).unwrap();
+        let b = Tensor::from_vec(values(k * n, 11), &[k, n]).unwrap();
+        let out = a.matmul(&b);
+        let x = a.data();
+        let w = b.data();
+        let y = out.data();
+        for r in 0..m {
+            for c in 0..n {
+                let reference: f32 = (0..k).map(|j| x[r * k + j] * w[j * n + c]).sum();
+                assert_eq!(y[r * n + c], reference, "shape {m}x{k}x{n}, cell {r}x{c}");
+            }
+        }
+        // A physically transposed input is routed to the strided kernel.
+        // These binary fractions make every multiply and sum exact in f32.
+        let strided = a.transpose().contiguous().transpose();
+        assert_eq!(*strided.matmul(&b).data(), *y);
+        let transposed = b.transpose().contiguous();
+        assert_eq!(*a.matmul_t(&transposed).data(), *y);
+        assert_eq!(*a.matmul_t(&b.transpose()).data(), *y);
+    }
+}

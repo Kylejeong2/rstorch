@@ -1,3 +1,6 @@
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+mod sme;
+
 use super::{elementwise::Broadcast, numel, Tensor};
 use gemm::Parallelism;
 use rayon::prelude::*;
@@ -162,6 +165,28 @@ impl Product {
         )
     }
 
+    fn forward(&self, a: &[f32], b: &[f32], bias: Option<&Tensor>, len: usize) -> Vec<f32> {
+        let Self { m, n, .. } = *self;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        if bias.is_none() && self.batch.shape.is_empty() && !self.left_t && !self.right_t {
+            if let Some(out) = sme::product(a, b, m, self.k, n) {
+                return out;
+            }
+        }
+
+        let mut out = vec![0.; len];
+        if let Some(bias) = bias.filter(|_| n > 0) {
+            let values = bias.data();
+            for row in out.chunks_exact_mut(n) {
+                row.copy_from_slice(&values);
+            }
+        }
+        self.matrices(a, b, |left, right, _, _, o| {
+            left.mul_into(right, &mut out[o..o + m * n], bias.is_some())
+        });
+        out
+    }
+
     fn matrices(
         &self,
         a: &[f32],
@@ -235,16 +260,7 @@ impl Tensor {
         let ((a, left_t), (b, right_t)) = (self.matrix_data(), rhs.matrix_data());
         let (plan, shape) = Product::new(self.shape(), rhs.shape(), transpose, left_t, right_t);
         let (m, n, k) = (plan.m, plan.n, plan.k);
-        let mut out = vec![0.; numel(&shape)];
-        if let Some(bias) = bias.filter(|_| n > 0) {
-            let values = bias.data();
-            for row in out.chunks_exact_mut(n) {
-                row.copy_from_slice(&values);
-            }
-        }
-        plan.matrices(&a, &b, |left, right, _, _, o| {
-            left.mul_into(right, &mut out[o..o + m * n], bias.is_some())
-        });
+        let out = plan.forward(&a, &b, bias, numel(&shape));
         let (ga, gb) = (self.requires_grad(), rhs.requires_grad());
         let parents = [self, rhs, bias.unwrap_or(rhs)];
         let gbias = bias.map(|b| b.requires_grad());
