@@ -110,6 +110,33 @@ kernel void product(device const float *a [[buffer(0)]],
     }
 }
 
+// For a small result and long inner dimension, split a 16x16 output tile
+// over four SIMD groups. Independent 8x8 products need no shared memory.
+kernel void product_narrow(device const float *a [[buffer(0)]],
+                           device const float *b [[buffer(1)]],
+                           device float *out [[buffer(2)]],
+                           constant uint4 &p [[buffer(3)]],
+                           uint group [[threadgroup_position_in_grid]],
+                           uint sg [[simdgroup_index_in_threadgroup]]) {
+    const uint m = p.x, k = p.y, n = p.z;
+    const uint cols = n / 16, rows = m / 16;
+    const uint batch = group / (rows * cols);
+    const uint row = group / cols % rows * 16 + sg / 2 * 8;
+    const uint col = group % cols * 16 + sg % 2 * 8;
+    a += (p.w & 4) ? 0 : batch * m * k;
+    b += (p.w & 8) ? 0 : batch * k * n;
+
+    auto acc = make_filled_simdgroup_matrix<float, 8, 8>(0.f);
+    #pragma unroll 2
+    for (uint z = 0; z < k; z += 8) {
+        simdgroup_float8x8 left, right;
+        simdgroup_load(left, a + row*k + z, k);
+        simdgroup_load(right, b + z*n + col, n);
+        simdgroup_multiply_accumulate(acc, left, right, acc);
+    }
+    simdgroup_store(acc, out + batch*m*n + row*n + col, n);
+}
+
 template<typename T>
 kernel void quantize(device const float *a [[buffer(0)]],
                      device float *out [[buffer(2)]],

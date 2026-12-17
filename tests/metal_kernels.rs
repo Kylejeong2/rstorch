@@ -30,6 +30,7 @@ fn complete_tiles_and_recycled_outputs_do_not_alias() {
     for (m, k, n) in [
         (16, 16, 16),
         (48, 80, 32),
+        (48, 272, 144),
         (128, 64, 160),
         (512, 32, 128),
         (1024, 16, 512),
@@ -82,17 +83,25 @@ fn half_inputs_handle_unaligned_batches_transposes_and_fp32_gradients() {
 #[test]
 #[ignore = "requires an Apple GPU with SIMD-group matrix support"]
 fn long_inner_dimensions_cover_every_panel() {
-    // Two row strips, two column blocks and multiple batches. Exact binary
-    // fractions make a missing or misplaced tile distinguishable from noise.
+    // Exact binary fractions make a missing or misplaced tile distinguishable
+    // from noise. The second shape also exercises partial groups of tiles.
     let matrix = |shape: &[usize], stride: usize| {
         let values = (0..shape.iter().product())
             .map(|i| (((i * stride + i / 17) % 29) as f32 - 14.) / 64.)
             .collect();
         Tensor::from_vec(values, shape).unwrap()
     };
-    let a = matrix(&[1, 1024, 2064], 5);
-    let b = matrix(&[2, 2064, 512], 3);
-    let x = a.to(Device::Metal).unwrap();
-    let y = b.to(Device::Metal).unwrap();
-    compare(&a.matmul(&b), &x.matmul(&y));
+    for (lhs, rhs) in [
+        ([1, 1024, 2064], [2, 2064, 512]),
+        ([2, 576, 2112], [1, 2112, 640]),
+    ] {
+        let a = matrix(&lhs, 5);
+        let b = matrix(&rhs, 3);
+        let x = a.to(Device::Metal).unwrap();
+        let y = b.to(Device::Metal).unwrap();
+        let expected = a.matmul(&b);
+        compare(&expected, &x.matmul(&y));
+        // Reusing a completed destination must overwrite its previous contents.
+        compare(&expected.scalar_mul(-1.), &x.matmul(&y.scalar_mul(-1.)));
+    }
 }

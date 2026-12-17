@@ -120,7 +120,9 @@ struct Precision {
 
 struct Matrices {
     small: Pipeline,
+    narrow: Pipeline,
     large: Pipeline,
+    tensor_ops: Option<Pipeline>,
     half: Precision,
     bfloat: Result<Precision, String>,
 }
@@ -133,7 +135,7 @@ impl Matrices {
                 Some(options),
             )
             .map_err(|e| format!("Metal matrix shader compilation failed: {e}"))?;
-        let compile = |name: &str, threads| {
+        let compile = |lib: &Metal<dyn MTLLibrary>, name: &str, threads| {
             let function = lib
                 .newFunctionWithName(&NSString::from_str(name))
                 .ok_or_else(|| format!("Metal kernel {name} unavailable on this GPU"))?;
@@ -149,6 +151,20 @@ impl Matrices {
             }
             Ok(pipeline)
         };
+        // Build the optional Metal 4 shader separately. Older OS releases
+        // and devices without MPP retain the SIMD-group implementation.
+        let tensor_ops = if device.supportsFamily(MTLGPUFamily::Metal4) {
+            device
+                .newLibraryWithSource_options_error(
+                    &NSString::from_str(include_str!("tensor_ops.metal")),
+                    Some(options),
+                )
+                .ok()
+                .and_then(|lib| compile(&lib, "product_f32", 128).ok())
+        } else {
+            None
+        };
+        let compile = |name: &str, threads| compile(&lib, name, threads);
         let precision = |name: &str| -> Result<Precision, String> {
             Ok(Precision {
                 product: compile(&format!("product_{name}"), 64)?,
@@ -157,7 +173,9 @@ impl Matrices {
         };
         Ok(Self {
             small: compile("product_small", 32)?,
+            narrow: compile("product_narrow", 128)?,
             large: compile("product_large", 64)?,
+            tensor_ops,
             half: precision("half")?,
             bfloat: precision("bfloat"),
         })
@@ -265,7 +283,7 @@ impl Context {
         f(&state.encoding.as_ref().unwrap().0)?;
         state.operations += 1;
         state.elements = state.elements.saturating_add(elements);
-        if state.operations >= 32 || state.elements >= 2 * 1024 * 1024 {
+        if state.operations >= 32 || state.elements >= 8 * 1024 * 1024 {
             state.flush()?;
         }
         Ok(())
@@ -579,7 +597,7 @@ impl Buffer {
 
     pub(crate) fn matmul_cast(&self, rhs: &Self, spec: Gemm, bf16: bool) -> Result<Self, String> {
         let pipeline = &context()?.precision(bf16)?.product;
-        self.product(rhs, spec, Some((pipeline, 32)))
+        self.product(rhs, spec, Some((pipeline, 32, 64)))
     }
 
     pub(crate) fn matmul(&self, rhs: &Self, spec: Gemm) -> Result<Self, String> {
@@ -596,10 +614,17 @@ impl Buffer {
         let fast = context()?.matrices.as_ref().and_then(|matrices| {
             if trans_a || trans_b || ![m, k, n].iter().all(|d| d.is_multiple_of(16)) {
                 None
+            } else if k >= 128 && m.saturating_mul(n) <= 16 * 1024 {
+                Some((&matrices.narrow, 16, 128))
             } else if m.min(n) >= 128 && m.is_multiple_of(32) && n.is_multiple_of(32) {
-                Some((&matrices.large, 32))
+                if m.is_multiple_of(64) && n.is_multiple_of(64) && m.min(n).min(k) >= 512 {
+                    if let Some(pipeline) = &matrices.tensor_ops {
+                        return Some((pipeline, 64, 128));
+                    }
+                }
+                Some((&matrices.large, 32, 64))
             } else {
-                Some((&matrices.small, 16))
+                Some((&matrices.small, 16, 32))
             }
         });
         self.product(rhs, spec, fast)
@@ -609,7 +634,7 @@ impl Buffer {
         &self,
         rhs: &Self,
         spec: Gemm,
-        shader: Option<(&Pipeline, usize)>,
+        shader: Option<(&Pipeline, usize, usize)>,
     ) -> Result<Self, String> {
         let Gemm {
             m,
@@ -637,19 +662,31 @@ impl Buffer {
         }
         let ctx = context()?;
         autoreleasepool(|_| {
-            if let Some((pipeline, tile)) = shader {
+            if let Some((pipeline, tile, threads)) = shader {
                 let flags = trans_a as u32
                     | (trans_b as u32) << 1
                     | (broadcast_a as u32) << 2
                     | (broadcast_b as u32) << 3;
                 let groups = m.div_ceil(tile) * n.div_ceil(tile) * batch;
-                return ctx.dispatch(
-                    pipeline,
-                    [self, rhs, &output],
-                    [m as u32, k as u32, n as u32, flags],
-                    groups,
-                    2 * tile,
-                );
+                let dispatch = |pass: u32| {
+                    ctx.dispatch(
+                        pipeline,
+                        [self, rhs, &output],
+                        [m as u32, k as u32, n as u32, flags | (pass << 4)],
+                        groups,
+                        threads,
+                    )
+                };
+                // Metal 4 tiles can stream four smaller panels through cache.
+                // Each pass starts on a multiple of 16 elements. The tracked
+                // queue orders updates to this call's private output.
+                if tile == 64 && k >= 2048 && k.is_multiple_of(64) {
+                    for pass in 1..=4 {
+                        dispatch(pass)?;
+                    }
+                    return Ok(());
+                }
+                return dispatch(0);
             }
             ctx.encode(output.len, |command| {
                 let count = if broadcast_a || broadcast_b { 1 } else { batch };
