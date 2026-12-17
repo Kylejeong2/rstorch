@@ -672,6 +672,14 @@ impl<const D: usize> Module for BatchNorm<D> {
     fn named_parameters(&self) -> Vec<(String, &dyn Parameter)> {
         vec![("weight".into(), &self.weight), ("bias".into(), &self.bias)]
     }
+    fn buffers_mut(&mut self) -> Vec<&mut Tensor> {
+        vec![
+            &mut self.running_mean,
+            &mut self.running_var,
+            &mut self.num_batches_tracked,
+        ]
+    }
+
     fn named_buffers(&self) -> Vec<(String, &Tensor)> {
         vec![
             ("running_mean".into(), &self.running_mean),

@@ -1,11 +1,13 @@
-//! Dense CPU tensors with row-major storage and permutation views. Cloning a handle shares data and gradient
+//! Dense tensors with row-major storage and permutation views. Cloning a handle shares data and gradient
 //! identity. `data()` gives an immutable snapshot for kernels and saved inputs.
+mod accelerated;
 mod elementwise;
 mod indexing;
 mod matmul;
 mod reductions;
 
 use crate::autograd::{self, Node};
+use crate::{device::Storage, Device};
 use rand::{rngs::StdRng, Rng, SeedableRng};
 use rand_distr::StandardNormal;
 use std::cell::RefCell;
@@ -31,7 +33,7 @@ pub struct TensorInner {
     pub numel: usize,
     // Map logical axes to physical axes. None is contiguous row-major storage.
     axes: Option<Box<[usize]>>,
-    storage: Arc<RwLock<Arc<Vec<f32>>>>,
+    storage: Arc<RwLock<Storage>>,
     grad: Mutex<Option<Tensor>>,
     retain: AtomicBool,
     frozen: AtomicBool,
@@ -116,11 +118,12 @@ fn axis(dim: i32, rank: usize) -> usize {
 
 impl Tensor {
     fn build(
-        storage: Arc<RwLock<Arc<Vec<f32>>>>,
+        storage: Arc<RwLock<Storage>>,
         shape: &[usize],
         node: Option<Node>,
         axes: Option<Box<[usize]>>,
     ) -> Self {
+        let device = storage.read().unwrap().device().name();
         Self {
             requires_grad: node.is_some(),
             inner: Arc::new(TensorInner {
@@ -129,7 +132,7 @@ impl Tensor {
                 shape: shape.to_vec(),
                 ndim: shape.len(),
                 numel: numel(shape),
-                device: "cpu",
+                device,
                 grad: Mutex::new(None),
                 retain: AtomicBool::new(false),
                 frozen: AtomicBool::new(false),
@@ -139,8 +142,74 @@ impl Tensor {
     }
 
     fn owned(data: Vec<f32>, shape: &[usize], node: Option<Node>) -> Self {
+        Self::from_storage(data.into(), shape, node)
+    }
+
+    pub(crate) fn from_storage(data: Storage, shape: &[usize], node: Option<Node>) -> Self {
         assert_eq!(data.len(), numel(shape), "invalid output shape");
-        Self::build(Arc::new(RwLock::new(Arc::new(data))), shape, node, None)
+        Self::build(Arc::new(RwLock::new(data)), shape, node, None)
+    }
+
+    pub fn device_type(&self) -> Device {
+        self.device.parse().expect("invalid internal device")
+    }
+
+    pub(crate) fn same_device(parents: &[&Self]) -> Device {
+        let device = parents.first().map_or(Device::Cpu, |t| t.device_type());
+        assert!(
+            parents.iter().all(|t| t.device == device.name()),
+            "mixed tensor devices, move inputs to the same device first"
+        );
+        device
+    }
+
+    /// A differentiable copy. Use detach() first for an independent leaf.
+    pub fn to(&self, device: Device) -> Result<Self, String> {
+        if self.device == device.name() {
+            return Ok(self.clone());
+        }
+        let values = self.logical_storage().on(device)?;
+        let node = Node::native(&[self], |grad| vec![grad.clone()]);
+        Ok(Self::from_storage(values, self.shape(), node))
+    }
+
+    pub(crate) fn moved_leaf(&self, device: Device) -> Result<Self, String> {
+        if self.device_type() == device {
+            return Ok(self.clone());
+        }
+        let mut moved = self.detach().to(device)?;
+        moved.set_requires_grad(self.requires_grad());
+        if let Some(grad) = self.grad() {
+            *moved.grad.lock().unwrap() = Some(grad.to(device)?);
+        }
+        Ok(moved)
+    }
+
+    pub fn to_device(&self, device: &str) -> Result<Self, String> {
+        self.to(device.parse()?)
+    }
+
+    pub fn cpu(&self) -> Self {
+        self.to(Device::Cpu).expect("device readback failed")
+    }
+
+    pub(crate) fn raw_storage(&self) -> Storage {
+        self.storage.read().unwrap().clone()
+    }
+
+    pub(crate) fn logical_storage(&self) -> Storage {
+        if self.is_contiguous() {
+            self.raw_storage()
+        } else {
+            Storage::upload(self.device_type(), self.to_vec()).unwrap()
+        }
+    }
+
+    pub(crate) fn replace_storage(&self, data: Storage) {
+        assert!(self.is_leaf() && self.is_contiguous());
+        assert_eq!(self.device_type(), data.device());
+        assert_eq!(self.numel, data.len());
+        *self.storage.write().unwrap() = data;
     }
 
     /// Define a differentiable operation. Return one gradient per parent, in
@@ -152,7 +221,13 @@ impl Tensor {
         parents: &[&Self],
         backward: impl Fn(&[f32]) -> Vec<Vec<f32>> + Send + Sync + 'static,
     ) -> Self {
-        Self::owned(data, shape, Node::record(parents, backward))
+        let device = Self::same_device(parents);
+        let node = Node::record(parents, backward);
+        Self::from_storage(
+            Storage::upload(device, data).expect("output transfer failed"),
+            shape,
+            node,
+        )
     }
 
     pub fn new(data: Option<Vec<f32>>, device: &str, requires_grad: bool) -> Result<Self, String> {
@@ -175,12 +250,14 @@ impl Tensor {
     }
 
     pub fn from_vec_device(data: Vec<f32>, shape: &[usize], device: &str) -> Result<Self, String> {
-        if device != "cpu" {
-            return Err(format!(
-                "unsupported device {device:?}, only cpu is available"
-            ));
+        if data.len() != checked_numel(shape)? {
+            return Err("tensor data length does not match shape".into());
         }
-        Self::from_vec(data, shape)
+        Ok(Self::from_storage(
+            Storage::upload(device.parse()?, data)?,
+            shape,
+            None,
+        ))
     }
 
     pub fn of_slice(data: &[f32]) -> Self {
@@ -200,10 +277,10 @@ impl Tensor {
         Self::full(shape, 1.)
     }
     pub fn ones_like(&self) -> Result<Self, String> {
-        Ok(Self::ones(self.shape()))
+        Self::ones(self.shape()).to(self.device_type())
     }
     pub fn zeros_like(&self) -> Result<Self, String> {
-        Self::zeros(self.shape())
+        Self::zeros(self.shape())?.to(self.device_type())
     }
     pub fn eye(n: usize) -> Self {
         let mut data = vec![0.; numel(&[n, n])];
@@ -254,7 +331,7 @@ impl Tensor {
         self.shape[axis(dim, self.ndim)]
     }
     fn raw_data(&self) -> Arc<Vec<f32>> {
-        self.storage.read().unwrap().clone()
+        self.storage.read().unwrap().host()
     }
     /// Immutable snapshot in logical, row-major order. Materializes permutations.
     pub fn data(&self) -> Arc<Vec<f32>> {
@@ -288,24 +365,26 @@ impl Tensor {
         } else {
             data
         };
-        *self.storage.write().unwrap() = Arc::new(data);
+        *self.storage.write().unwrap() = Storage::upload(self.device_type(), data)?;
         Ok(())
     }
     /// Update a leaf in place, copying only if a snapshot is still live.
     /// The closure must not access the same storage through another handle.
+    #[allow(irrefutable_let_patterns)]
     pub fn update_data(&self, f: impl FnOnce(&mut [f32])) {
         assert!(self.is_leaf(), "only leaf tensors can be updated");
         let mut data = self.storage.write().unwrap();
         if let Some(order) = &self.axes {
-            let mut values = indexing::permute(&data, &self.physical_shape(), order);
+            let mut values = indexing::permute(&data.host(), &self.physical_shape(), order);
             f(&mut values);
-            *data = Arc::new(indexing::permute(
-                &values,
-                self.shape(),
-                &self.inverse_axes(),
-            ));
+            let raw = indexing::permute(&values, self.shape(), &self.inverse_axes());
+            *data = Storage::upload(self.device_type(), raw).unwrap();
+        } else if let Storage::Cpu(host) = &mut *data {
+            f(Arc::make_mut(host).as_mut_slice());
         } else {
-            f(Arc::make_mut(&mut *data).as_mut_slice());
+            let mut host = Arc::unwrap_or_clone(data.host());
+            f(&mut host);
+            *data = Storage::upload(self.device_type(), host).unwrap();
         }
     }
     pub fn is_same(&self, other: &Self) -> bool {
@@ -360,23 +439,23 @@ impl Tensor {
     pub fn retains_grad(&self) -> bool {
         self.retain.load(Ordering::Relaxed)
     }
-    pub(crate) fn accumulate_grad(&self, grad: Vec<f32>) {
+    pub(crate) fn accumulate_grad(&self, grad: Storage) {
         let mut slot = self.grad.lock().unwrap();
         if !self.requires_grad() {
             return;
         }
         if let Some(old) = slot.as_ref() {
-            old.update_data(|values| autograd::accumulate(values, &grad));
+            old.storage.write().unwrap().accumulate(&grad);
         } else {
-            *slot = Some(Self::owned(grad, self.shape(), None));
+            *slot = Some(Self::from_storage(grad, self.shape(), None));
         }
     }
     pub fn backward(&self) {
         assert_eq!(self.numel, 1, "non-scalar outputs need backward_with_grad");
-        autograd::backward(self, vec![1.]);
+        autograd::backward(self, vec![1.].into());
     }
     pub fn backward_with_grad(&self, grad: &Self) {
         assert_eq!(self.shape(), grad.shape(), "gradient shape mismatch");
-        autograd::backward(self, grad.to_vec());
+        autograd::backward(self, grad.logical_storage());
     }
 }

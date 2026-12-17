@@ -1,5 +1,7 @@
 """Cross-check a Rust training run against PyTorch. Run from the crate root."""
+import argparse
 import json
+import os
 import subprocess
 import tempfile
 from collections import defaultdict
@@ -11,6 +13,10 @@ from torch import nn
 
 
 def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--device", choices=("cpu", "metal", "cuda"), default="cpu")
+    args = parser.parse_args()
+    features = [] if args.device == "cpu" else ["--features", args.device]
     torch.manual_seed(42)
     model = nn.Sequential(
         nn.Linear(8, 16), nn.GELU(), nn.LayerNorm(16), nn.Linear(16, 4)
@@ -29,8 +35,8 @@ def main():
         before, after = [str(Path(tmp) / f"{key}.safetensors") for key in ("in", "out")]
         save_file(model.state_dict(), before)
         rows = subprocess.check_output(
-            ["cargo", "run", "--release", "--locked", "--example", "parity",
-             "--", before, after], text=True
+            ["cargo", "run", "--release", "--locked", *features, "--example", "parity",
+             "--", before, after], text=True, env={**os.environ, "RSTORCH_DEVICE": args.device}
         ).splitlines()
         assert len(rows) == 5
         for step, row in enumerate(rows):
@@ -55,7 +61,7 @@ def main():
             check("updated weights", updated[name], param)
         model.load_state_dict(updated, strict=True)
 
-    print(f"Passed 5 AdamW steps against PyTorch {torch.__version__} on CPU")
+    print(f"Passed 5 rstorch {args.device} AdamW steps against PyTorch {torch.__version__} on CPU")
     for name, value in errors.items():
         print(f"{name:22} max absolute error {value:.3g}")
 

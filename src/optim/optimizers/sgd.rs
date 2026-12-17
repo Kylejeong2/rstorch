@@ -69,6 +69,26 @@ impl Optimizer for SGD {
         );
         for (i, (_, _, param)) in self.params.parameters.iter().enumerate() {
             let Some(grad) = param.grad() else { continue };
+            if param.device != "cpu" && param.is_contiguous() {
+                use crate::device::Op::*;
+                let w = param.raw_storage();
+                let mut g = grad.raw_storage();
+                if decay != 0. {
+                    g = g.binary(&w.scalar(Mul, decay), Add);
+                }
+                if momentum != 0. {
+                    let v = &self.velocity_cache[i];
+                    let next = v.raw_storage().scalar(Mul, momentum).binary(&g, Add);
+                    g = if self.nesterov {
+                        g.binary(&next.scalar(Mul, momentum), Add)
+                    } else {
+                        next.clone()
+                    };
+                    v.replace_storage(next);
+                }
+                param.replace_storage(w.binary(&g.scalar(Mul, lr), Sub));
+                continue;
+            }
             let grad = grad.data();
             if momentum == 0.0 {
                 param.update_data(|weights| {
@@ -141,7 +161,7 @@ impl Optimizer for SGD {
         self.velocity_cache = velocities
             .into_iter()
             .zip(&self.params.parameters)
-            .map(|(values, (_, _, p))| Tensor::from_vec(values, p.shape()))
+            .map(|(values, (_, _, p))| Tensor::from_vec_device(values, p.shape(), p.device))
             .collect::<Result<_, _>>()?;
         self.lr = lr;
         self.momentum = momentum;

@@ -1,4 +1,5 @@
 use super::{numel, Tensor};
+use crate::device::Op;
 use std::f32::consts::{FRAC_1_SQRT_2, PI};
 
 /// Equal trailing dimensions form a contiguous inner loop. Leading dimensions
@@ -130,18 +131,38 @@ impl Tensor {
     }
 
     pub fn add(&self, rhs: &Self) -> Self {
+        if self.device != "cpu" {
+            if let Some(result) = self.gpu_binary(rhs, Op::Add) {
+                return result;
+            }
+        }
         self.binary(rhs, |x, y| x + y, |_, _| (1., 1.))
     }
     pub fn sub(&self, rhs: &Self) -> Self {
+        if self.device != "cpu" {
+            if let Some(result) = self.gpu_binary(rhs, Op::Sub) {
+                return result;
+            }
+        }
         self.binary(rhs, |x, y| x - y, |_, _| (1., -1.))
     }
     pub fn mul(&self, rhs: &Self) -> Self {
+        if self.device != "cpu" {
+            if let Some(result) = self.gpu_binary(rhs, Op::Mul) {
+                return result;
+            }
+        }
         self.binary(rhs, |x, y| x * y, |x, y| (y, x))
     }
     pub fn elementwise_mul(&self, rhs: &Self) -> Self {
         self.mul(rhs)
     }
     pub fn div(&self, rhs: &Self) -> Self {
+        if self.device != "cpu" {
+            if let Some(result) = self.gpu_binary(rhs, Op::Div) {
+                return result;
+            }
+        }
         self.binary(rhs, |x, y| x / y, |x, y| (y.recip(), -x / y / y))
     }
     pub fn pow_tensor(&self, rhs: &Self) -> Self {
@@ -170,18 +191,36 @@ impl Tensor {
     }
 
     pub fn scalar_mul(&self, s: f32) -> Self {
+        if self.device != "cpu" {
+            return self.gpu_unary(Op::Mul, s);
+        }
         self.unary(|x| x * s, move |_| s)
     }
     pub fn scalar_add(&self, s: f32) -> Self {
+        if self.device != "cpu" {
+            return self.gpu_unary(Op::Add, s);
+        }
         self.unary(|x| x + s, |_| 1.)
     }
     pub fn neg(&self) -> Self {
         self.scalar_mul(-1.)
     }
     pub fn abs(&self) -> Self {
-        self.unary(f32::abs, |x| if x == 0. { 0. } else { x.signum() })
+        if self.device != "cpu" {
+            return self.gpu_unary(Op::Abs, 0.);
+        }
+        self.unary(f32::abs, |x| {
+            if x == 0. || x.is_nan() {
+                0.
+            } else {
+                x.signum()
+            }
+        })
     }
     pub fn pow(&self, p: f32) -> Self {
+        if self.device != "cpu" && p == 2. {
+            return self.mul(self);
+        }
         match p {
             0. => self.unary(|_| 1., |_| 0.),
             1. => self.unary(|x| x, |_| 1.),
@@ -193,33 +232,57 @@ impl Tensor {
         self.pow(2.)
     }
     pub fn sqrt(&self) -> Self {
+        if self.device != "cpu" {
+            return self.gpu_unary(Op::Sqrt, 0.);
+        }
         self.unary(f32::sqrt, |x| 0.5 / x.sqrt())
     }
     pub fn rsqrt(&self) -> Self {
         self.unary(|x| x.sqrt().recip(), |x| -0.5 / x.sqrt() / x)
     }
     pub fn reciprocal(&self) -> Self {
+        if self.device != "cpu" {
+            return self.gpu_unary(Op::ReverseDiv, 1.);
+        }
         self.unary(f32::recip, |x| -1. / (x * x))
     }
     pub fn log(&self) -> Self {
+        if self.device != "cpu" {
+            return self.gpu_unary(Op::Log, 0.);
+        }
         self.unary(f32::ln, f32::recip)
     }
     pub fn log1p(&self) -> Self {
         self.unary(f32::ln_1p, |x| (1. + x).recip())
     }
     pub fn exp(&self) -> Self {
+        if self.device != "cpu" {
+            return self.gpu_unary(Op::Exp, 0.);
+        }
         self.unary(f32::exp, f32::exp)
     }
     pub fn sin(&self) -> Self {
+        if self.device != "cpu" {
+            return self.gpu_unary(Op::Sin, 0.);
+        }
         self.unary(f32::sin, f32::cos)
     }
     pub fn cos(&self) -> Self {
+        if self.device != "cpu" {
+            return self.gpu_unary(Op::Cos, 0.);
+        }
         self.unary(f32::cos, |x| -x.sin())
     }
     pub fn tanh(&self) -> Self {
+        if self.device != "cpu" {
+            return self.gpu_unary(Op::Tanh, 0.);
+        }
         self.unary(f32::tanh, |x| 1. - x.tanh().powi(2))
     }
     pub fn relu(&self) -> Self {
+        if self.device != "cpu" {
+            return self.gpu_unary(Op::Relu, 0.);
+        }
         self.unary(
             |x| if x < 0. { 0. } else { x },
             |x| if x <= 0. { 0. } else { 1. },
@@ -238,6 +301,9 @@ impl Tensor {
         )
     }
     pub fn sigmoid(&self) -> Self {
+        if self.device != "cpu" {
+            return self.gpu_unary(Op::Sigmoid, 0.);
+        }
         self.unary(sigmoid, |x| {
             let s = sigmoid(x);
             s * (1. - s)
@@ -328,14 +394,26 @@ binary_operator!(
     Sub,
     sub,
     |t: &Tensor, s: f32| t.scalar_add(-s),
-    |t: &Tensor, s: f32| t.unary(|x| s - x, |_| -1.)
+    |t: &Tensor, s: f32| if t.device != "cpu" {
+        t.neg().scalar_add(s)
+    } else {
+        t.unary(|x| s - x, |_| -1.)
+    }
 );
 binary_operator!(Mul, mul, Tensor::scalar_mul, Tensor::scalar_mul);
 binary_operator!(
     Div,
     div,
-    |t: &Tensor, s: f32| t.unary(|x| x / s, move |_| 1. / s),
-    |t: &Tensor, s: f32| t.unary(|x| s / x, move |x| -s / x / x)
+    |t: &Tensor, s: f32| if t.device != "cpu" {
+        t.gpu_unary(Op::Div, s)
+    } else {
+        t.unary(|x| x / s, move |_| 1. / s)
+    },
+    |t: &Tensor, s: f32| if t.device != "cpu" {
+        t.gpu_unary(Op::ReverseDiv, s)
+    } else {
+        t.unary(|x| s / x, move |x| -s / x / x)
+    }
 );
 
 impl std::ops::Neg for &Tensor {

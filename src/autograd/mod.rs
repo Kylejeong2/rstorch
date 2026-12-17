@@ -2,7 +2,7 @@
 //! Gradients accumulate on leaves between calls to `backward` and `zero_grad`.
 pub mod functions;
 
-use crate::Tensor;
+use crate::{device::Storage, Tensor};
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
@@ -33,7 +33,7 @@ pub fn with_grad<T>(f: impl FnOnce() -> T) -> T {
     run(true, f)
 }
 
-type Backward = dyn Fn(&[f32]) -> Vec<Vec<f32>> + Send + Sync;
+type Backward = dyn Fn(&Storage) -> Vec<Storage> + Send + Sync;
 
 pub(crate) struct Node {
     pub parents: Vec<Option<Tensor>>,
@@ -44,6 +44,14 @@ impl Node {
     pub fn record(
         parents: &[&Tensor],
         backward: impl Fn(&[f32]) -> Vec<Vec<f32>> + Send + Sync + 'static,
+    ) -> Option<Self> {
+        Self::native(parents, move |g| {
+            backward(&g.host()).into_iter().map(Storage::from).collect()
+        })
+    }
+    pub fn native(
+        parents: &[&Tensor],
+        backward: impl Fn(&Storage) -> Vec<Storage> + Send + Sync + 'static,
     ) -> Option<Self> {
         (is_grad_enabled() && parents.iter().any(|t| t.requires_grad())).then(|| Self {
             parents: parents
@@ -71,10 +79,10 @@ pub fn grad(
 ) -> Vec<Option<Tensor>> {
     let seed = if let Some(g) = grad_output {
         assert_eq!(output.shape(), g.shape(), "gradient shape mismatch");
-        g.to_vec()
+        g.logical_storage()
     } else {
         assert_eq!(output.numel, 1, "non-scalar outputs need grad_output");
-        vec![1.]
+        vec![1.].into()
     };
     let mut values: HashMap<_, _> = inputs
         .iter()
@@ -85,13 +93,13 @@ pub fn grad(
         .collect();
     traverse(output, seed, |t, g| {
         if let Some(slot) = values.get_mut(&t.id()) {
-            *slot = Some(Tensor::from_vec(g, t.shape()).expect("invalid gradient shape"));
+            *slot = Some(Tensor::from_storage(g, t.shape(), None));
         }
     });
     inputs.iter().map(|t| values[&t.id()].clone()).collect()
 }
 
-pub(crate) fn backward(root: &Tensor, seed: Vec<f32>) {
+pub(crate) fn backward(root: &Tensor, seed: Storage) {
     traverse(root, seed, |t, g| {
         if t.is_leaf() || t.retains_grad() {
             t.accumulate_grad(g);
@@ -99,7 +107,7 @@ pub(crate) fn backward(root: &Tensor, seed: Vec<f32>) {
     });
 }
 
-fn traverse(root: &Tensor, seed: Vec<f32>, mut visit: impl FnMut(&Tensor, Vec<f32>)) {
+fn traverse(root: &Tensor, seed: Storage, mut visit: impl FnMut(&Tensor, Storage)) {
     assert!(
         root.requires_grad(),
         "backward requires a tensor that tracks gradients"
@@ -119,7 +127,7 @@ fn traverse(root: &Tensor, seed: Vec<f32>, mut visit: impl FnMut(&Tensor, Vec<f3
         }
     }
 
-    let mut pending = HashMap::from([(root.id(), seed)]);
+    let mut pending = HashMap::from([(root.id(), seed.on(root.device_type()).unwrap())]);
     for t in order.into_iter().rev() {
         let grad = pending.remove(&t.id()).expect("missing upstream gradient");
         if let Some(node) = &t.node {
@@ -132,9 +140,10 @@ fn traverse(root: &Tensor, seed: Vec<f32>, mut visit: impl FnMut(&Tensor, Vec<f3
             for (parent, g) in node.parents.iter().zip(grads) {
                 let Some(parent) = parent else { continue };
                 assert_eq!(g.len(), parent.numel, "wrong input gradient size");
+                let g = g.on(parent.device_type()).unwrap();
                 pending
                     .entry(parent.id())
-                    .and_modify(|sum| accumulate(sum, &g))
+                    .and_modify(|sum| sum.accumulate(&g))
                     .or_insert(g);
             }
         }

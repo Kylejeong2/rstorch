@@ -1,5 +1,5 @@
 use super::checkpoint;
-use crate::Tensor;
+use crate::{Device, Tensor};
 use std::collections::{BTreeMap, HashMap};
 use std::{fmt, io};
 
@@ -82,11 +82,45 @@ pub trait Module: fmt::Display {
         }
     }
 
-    fn to_device(&mut self, device: &str) {
-        assert_eq!(device, "cpu", "only CPU tensors are supported");
-        for param in self.parameters_mut() {
-            param.to_device(device);
+    /// Mutable counterpart to named_buffers for device transfers.
+    fn buffers_mut(&mut self) -> Vec<&mut Tensor> {
+        self.modules_mut()
+            .into_iter()
+            .flat_map(|m| m.buffers_mut())
+            .collect()
+    }
+
+    /// Transfer registered parameters and buffers before creating the optimizer.
+    /// Finish all fallible transfers before replacing any handles.
+    fn to(&mut self, device: Device) -> Result<(), String> {
+        device.check()?;
+        let mut moved = HashMap::new();
+        for t in self
+            .parameters()
+            .into_iter()
+            .map(|p| p.data())
+            .chain(self.named_buffers().into_iter().map(|(_, t)| t))
+        {
+            if t.device_type() != device && !moved.contains_key(&t.id()) {
+                moved.insert(t.id(), t.moved_leaf(device)?);
+            }
         }
+        for p in self.parameters_mut() {
+            if let Some(t) = moved.get(&p.data().id()) {
+                *p.data_mut() = t.clone();
+            }
+        }
+        for buffer in self.buffers_mut() {
+            if let Some(t) = moved.get(&buffer.id()) {
+                *buffer = t.clone();
+            }
+        }
+        Ok(())
+    }
+
+    fn to_device(&mut self, device: &str) {
+        self.to(device.parse().expect("invalid device"))
+            .expect("model transfer failed");
     }
 
     /// Preserve the original positional JSON keys. For exact tensor shapes and

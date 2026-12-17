@@ -104,7 +104,10 @@ impl<const MEMORY: bool> RecurrentCell<MEMORY> {
         {
             return Err(format!("expected state shape {shape:?}"));
         }
-        let init = |s: Option<&Tensor>| s.cloned().unwrap_or_else(|| Tensor::full(&shape, 0.));
+        let init = |s: Option<&Tensor>| {
+            s.cloned()
+                .unwrap_or_else(|| Tensor::full(&shape, 0.).to(input.device_type()).unwrap())
+        };
         let state = State {
             hidden: init(initial),
             memory: MEMORY.then(|| init(memory)),
@@ -277,7 +280,9 @@ impl<const MEMORY: bool> Recurrent<MEMORY> {
         for (i, layer) in self.layers.iter().enumerate() {
             let init = |state: Option<&Tensor>| match state {
                 Some(t) => t.narrow(0, i, 1).squeeze_dim(0),
-                None => Tensor::full(&shape[1..], 0.),
+                None => Tensor::full(&shape[1..], 0.)
+                    .to(input.device_type())
+                    .unwrap(),
             };
             let mut state = State {
                 hidden: init(initial),

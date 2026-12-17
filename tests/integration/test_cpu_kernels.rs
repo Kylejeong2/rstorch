@@ -13,7 +13,7 @@ fn cpu_storage_and_invalid_devices() {
             assert_eq!(x, 3. * y);
         }
     }
-    for name in ["cuda", "cuda:0", "mps", ""] {
+    for name in ["cuda:1", "unsupported", "mps:4", ""] {
         assert!(Tensor::from_vec_device(vec![1.], &[1], name).is_err());
     }
     assert!(Tensor::zeros(&[usize::MAX, 2]).is_err());

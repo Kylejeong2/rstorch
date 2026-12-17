@@ -1,5 +1,5 @@
 use super::{axis, numel, Node, Tensor};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 // Independent lanes allow SIMD and keep long sums accurate.
 fn sum(x: &[f32]) -> f32 {
@@ -58,6 +58,9 @@ impl Tensor {
         self.total(1. / self.numel as f32)
     }
     fn total(&self, scale: f32) -> Self {
+        if self.device != "cpu" && self.numel > 0 {
+            return self.gpu_reduce(&[], 1, self.numel, 1, scale);
+        }
         let len = self.numel;
         Self::from_op(vec![sum(&self.data()) * scale], &[], &[self], move |g| {
             vec![vec![g[0] * scale; len]]
@@ -88,6 +91,10 @@ impl Tensor {
     }
     fn reduce(&self, dim: i32, keepdim: bool, mean: bool) -> Self {
         let (shape, lanes) = self.reduction(dim, keepdim);
+        if self.device != "cpu" && self.numel > 0 && lanes.inner <= 1 << 24 {
+            let scale = if mean { 1. / lanes.width as f32 } else { 1. };
+            return self.gpu_reduce(&shape, lanes.outer, lanes.width, lanes.inner, scale);
+        }
         let x = self.data();
         let len = x.len();
         let scale = if mean { 1. / lanes.width as f32 } else { 1. };
@@ -186,6 +193,9 @@ impl Tensor {
     }
     fn normalized_exp(&self, dim: i32, log: bool) -> Self {
         let (_, lanes) = self.reduction(dim, true);
+        if self.device != "cpu" && self.numel > 0 && lanes.inner == 1 {
+            return self.gpu_softmax(lanes.width, log);
+        }
         let x = self.data();
         let mut out = vec![0.; self.numel];
         if !out.is_empty() {
@@ -235,7 +245,13 @@ impl Tensor {
             });
             vec![dx]
         });
-        Self::build(Arc::new(RwLock::new(data)), self.shape(), node, None)
+        Self::from_storage(
+            crate::device::Storage::Cpu(data)
+                .on(self.device_type())
+                .unwrap(),
+            self.shape(),
+            node,
+        )
     }
 }
 

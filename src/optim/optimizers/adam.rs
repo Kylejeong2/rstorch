@@ -4,6 +4,33 @@ use crate::optim::{
     Optimizer, OptimizerParams, OptimizerState,
 };
 
+use crate::device::{Device, Storage};
+
+#[derive(Clone)]
+struct Buffers {
+    step: u64,
+    first: Storage,
+    second: Storage,
+}
+
+impl Buffers {
+    fn load(m: Moments, device: Device) -> Result<Self, String> {
+        Ok(Self {
+            step: m.step,
+            first: Storage::upload(device, m.first)?,
+            second: Storage::upload(device, m.second)?,
+        })
+    }
+
+    fn save(&self) -> Moments {
+        Moments {
+            step: self.step,
+            first: std::sync::Arc::unwrap_or_clone(self.first.host()),
+            second: std::sync::Arc::unwrap_or_clone(self.second.host()),
+        }
+    }
+}
+
 /// Adam with coupled L2 regularization (default weight decay 0).
 pub type Adam = AdamOptimizer<false>;
 /// AdamW with decoupled weight decay (default 0.01).
@@ -17,7 +44,7 @@ pub struct AdamOptimizer<const DECOUPLED: bool> {
     betas: (f64, f64),
     eps: f32,
     weight_decay: f32,
-    moments: Vec<Option<Moments>>,
+    moments: Vec<Option<Buffers>>,
 }
 
 fn valid_betas((first, second): (f64, f64)) -> bool {
@@ -66,18 +93,50 @@ impl<const DECOUPLED: bool> Optimizer for AdamOptimizer<DECOUPLED> {
         let decay_factor = 1.0 - self.lr * decay;
         for ((_, _, p), state) in self.params.parameters.iter().zip(&mut self.moments) {
             let Some(grad) = p.grad() else { continue };
-            let grad = grad.data();
-            let state = state.get_or_insert_with(|| Moments {
-                step: 0,
-                first: vec![0.0; p.numel],
-                second: vec![0.0; p.numel],
+            let device = if p.is_contiguous() {
+                p.device_type()
+            } else {
+                Device::Cpu
+            };
+            let state = state.get_or_insert_with(|| {
+                Buffers::load(
+                    Moments {
+                        step: 0,
+                        first: vec![0.0; p.numel],
+                        second: vec![0.0; p.numel],
+                    },
+                    device,
+                )
+                .unwrap()
             });
             state.step += 1;
             // Evaluate the small bias corrections in f64 once per tensor.
             let step_size = (f64::from(self.lr) / (1.0 - beta1.powf(state.step as f64))) as f32;
             let correction = (1.0 - beta2.powf(state.step as f64)).sqrt() as f32;
+            if device != Device::Cpu {
+                // Update weights and both moments in a single device dispatch.
+                let params = [
+                    if DECOUPLED { decay_factor } else { 1. },
+                    if DECOUPLED { 0. } else { decay },
+                    (1. - beta1) as f32,
+                    beta2 as f32,
+                    (1. - beta2) as f32,
+                    step_size,
+                    correction,
+                    self.eps,
+                ];
+                let (w, m, v) =
+                    p.raw_storage()
+                        .adam(&grad.raw_storage(), &state.first, &state.second, params);
+                state.first = m;
+                state.second = v;
+                p.replace_storage(w);
+                continue;
+            }
+            let grad = grad.data();
+            let (first, second) = (state.first.cpu_mut(), state.second.cpu_mut());
             p.update_data(|weights| {
-                let moments = state.first.iter_mut().zip(&mut state.second);
+                let moments = first.iter_mut().zip(second);
                 for ((w, &g), (m, v)) in weights.iter_mut().zip(grad.iter()).zip(moments) {
                     let g = if DECOUPLED {
                         *w *= decay_factor;
@@ -115,7 +174,11 @@ impl<const DECOUPLED: bool> Optimizer for AdamOptimizer<DECOUPLED> {
                 betas: self.betas,
                 eps: self.eps,
                 weight_decay: self.weight_decay,
-                moments: self.moments.clone(),
+                moments: self
+                    .moments
+                    .iter()
+                    .map(|s| s.as_ref().map(Buffers::save))
+                    .collect(),
             },
         )
     }
@@ -153,6 +216,18 @@ impl<const DECOUPLED: bool> Optimizer for AdamOptimizer<DECOUPLED> {
                 }
             }
         }
+        let moments = moments
+            .into_iter()
+            .zip(&self.params.parameters)
+            .map(|(m, (_, _, p))| {
+                let device = if p.is_contiguous() {
+                    p.device_type()
+                } else {
+                    Device::Cpu
+                };
+                m.map(|m| Buffers::load(m, device)).transpose()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         self.lr = lr;
         self.betas = betas;
         self.eps = eps;

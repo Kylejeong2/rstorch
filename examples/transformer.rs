@@ -1,5 +1,6 @@
 //! Fit one word character by character with a small causal decoder.
 //! Run with `cargo run --release --example transformer`.
+mod common;
 use rstorch::prelude::*;
 
 const WIDTH: usize = 16;
@@ -7,14 +8,19 @@ const VOCAB: &[u8] = b"abrcd";
 const CONTEXT: usize = 11;
 
 fn main() -> Result<(), String> {
+    let device = common::device()?;
     manual_seed(42);
-    let tokens = nn::Embedding::new(VOCAB.len(), WIDTH);
-    let positions = nn::Embedding::new(CONTEXT, WIDTH);
-    let attention = nn::MultiheadAttention::new(WIDTH, 4).causal(true);
-    let head = nn::Sequential::new()
+    let mut tokens = nn::Embedding::new(VOCAB.len(), WIDTH);
+    let mut positions = nn::Embedding::new(CONTEXT, WIDTH);
+    let mut attention = nn::MultiheadAttention::new(WIDTH, 4).causal(true);
+    let mut head = nn::Sequential::new()
         .add(nn::LayerNorm::new(WIDTH))
         .add(nn::Linear::new(WIDTH, VOCAB.len(), true));
 
+    tokens.to(device)?;
+    positions.to(device)?;
+    attention.to(device)?;
+    head.to(device)?;
     let mut parameters = tokens.parameters();
     parameters.extend(positions.parameters());
     parameters.extend(attention.parameters());
@@ -33,7 +39,8 @@ fn main() -> Result<(), String> {
     let targets = Tensor::from_vec(
         sequence[1..].iter().map(|&i| i as f32).collect(),
         &[CONTEXT],
-    )?;
+    )?
+    .to(device)?;
     for step in 0..80 {
         let logits = forward(&sequence[..CONTEXT])?;
         let loss = nn::functional::cross_entropy_loss(&logits, &targets);

@@ -37,7 +37,10 @@ impl Parameter for ParameterTensor {
     }
 
     fn to_device(&mut self, device: &str) {
-        assert_eq!(device, "cpu", "only CPU tensors are supported");
+        self.base = self
+            .base
+            .moved_leaf(device.parse().expect("invalid device"))
+            .expect("parameter transfer failed");
     }
 
     fn shape(&self) -> &[usize] {

@@ -88,10 +88,10 @@ impl Tensor {
             if self.is_contiguous() {
                 self.storage.clone()
             } else {
-                Arc::new(RwLock::new(self.data()))
+                Arc::new(RwLock::new(self.logical_storage()))
             },
             shape,
-            Node::record(&[self], |g| vec![g.to_vec()]),
+            Node::native(&[self], |g| vec![g.clone()]),
             None,
         )
     }

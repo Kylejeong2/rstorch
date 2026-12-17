@@ -244,19 +244,46 @@ impl Tensor {
 
     // GEMM can read the two most common layouts directly, including batched
     // transposes. More general permutations materialize in logical order.
+    fn matrix_transposed(&self) -> bool {
+        let n = self.ndim;
+        self.axes.as_ref().is_some_and(|axes| {
+            n >= 2 && axes[n - 2..] == [n - 1, n - 2] && axes[..n - 2].iter().copied().eq(0..n - 2)
+        })
+    }
     fn matrix_data(&self) -> (std::sync::Arc<Vec<f32>>, bool) {
-        if let Some(axes) = &self.axes {
-            let n = self.ndim;
-            if n >= 2
-                && axes[n - 2..] == [n - 1, n - 2]
-                && axes[..n - 2].iter().copied().eq(0..n - 2)
-            {
-                return (self.raw_data(), true);
-            }
+        if self.matrix_transposed() {
+            (self.raw_data(), true)
+        } else {
+            (self.data(), false)
         }
-        (self.data(), false)
     }
     fn product(&self, rhs: &Self, transpose: bool, bias: Option<&Self>) -> Self {
+        if self.device != "cpu" && self.numel > 0 && rhs.numel > 0 {
+            let (plan, shape) = Product::new(
+                self.shape(),
+                rhs.shape(),
+                transpose,
+                self.matrix_transposed(),
+                rhs.matrix_transposed(),
+            );
+            let (m, k, n) = (plan.m, plan.k, plan.n);
+            let batch = numel(&shape) / (m * n);
+            let (ba, bb) = (self.numel / (m * k), rhs.numel / (k * n));
+            // Multi-axis partial broadcasts require nonuniform strides.
+            if (ba == 1 || ba == batch) && (bb == 1 || bb == batch) {
+                let spec = crate::device::Gemm {
+                    m,
+                    k,
+                    n,
+                    batch,
+                    trans_a: plan.left_t,
+                    trans_b: plan.right_t,
+                    broadcast_a: ba < batch,
+                    broadcast_b: bb < batch,
+                };
+                return self.gpu_product(rhs, transpose, bias, &shape, spec);
+            }
+        }
         let ((a, left_t), (b, right_t)) = (self.matrix_data(), rhs.matrix_data());
         let (plan, shape) = Product::new(self.shape(), rhs.shape(), transpose, left_t, right_t);
         let (m, n, k) = (plan.m, plan.n, plan.k);

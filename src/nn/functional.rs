@@ -53,7 +53,7 @@ pub fn dropout(input: &Tensor, p: f32, training: bool) -> Tensor {
             *x /= keep;
         }
     });
-    input.mul(&mask)
+    input.mul(&mask.to(input.device_type()).unwrap())
 }
 
 // Fuse the reduction and avoid constructing an elementwise loss tensor.
@@ -113,7 +113,7 @@ fn broadcast_difference(input: &Tensor, target: &Tensor) -> Result<Tensor, Strin
 }
 
 pub(super) fn try_mse_loss(input: &Tensor, target: &Tensor) -> Result<Tensor, String> {
-    if input.shape() != target.shape() {
+    if input.device != "cpu" || input.shape() != target.shape() {
         return Ok(broadcast_difference(input, target)?
             .square()
             .mean_all()
@@ -133,7 +133,7 @@ pub fn mse_loss(input: &Tensor, target: &Tensor) -> Tensor {
 }
 
 pub(super) fn try_l1_loss(input: &Tensor, target: &Tensor) -> Result<Tensor, String> {
-    if input.shape() != target.shape() {
+    if input.device != "cpu" || input.shape() != target.shape() {
         return Ok(broadcast_difference(input, target)?
             .abs()
             .mean_all()
@@ -207,6 +207,41 @@ pub(super) fn try_cross_entropy_loss(input: &Tensor, target: &Tensor) -> Result<
         }
     }
 
+    if input.device != target.device {
+        return Err("cross entropy inputs must be on the same device".into());
+    }
+    if input.device != "cpu" && input.ndim <= 2 && input.numel > 0 {
+        // Keep logits, probabilities, the reduction and backward on device.
+        // Index targets are validated on the host before building a dense mask.
+        let rows = input.numel / classes;
+        let (distribution, count) = if soft {
+            (target.clone(), rows)
+        } else {
+            let mut weights = vec![0.; input.numel];
+            let mut valid = 0;
+            for (i, &y) in target.data().iter().enumerate() {
+                if y == -100. {
+                    continue;
+                }
+                if y.fract() != 0. || y < 0. || y as usize >= classes {
+                    return Err(format!(
+                        "invalid class index {y} at position {i} for {classes} classes"
+                    ));
+                }
+                weights[i * classes + y as usize] = 1.;
+                valid += 1;
+            }
+            (
+                Tensor::from_vec_device(weights, input.shape(), input.device)?,
+                valid,
+            )
+        };
+        if count > 0 {
+            return Ok(
+                ((input.log_softmax(-1) * distribution).sum_all() / -(count as f32)).reshape(&[1]),
+            );
+        }
+    }
     let (logits, labels) = (input.data(), target.data());
     let stride: usize = input.shape()[axis + 1..].iter().product();
     let mut count = 0usize;

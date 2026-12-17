@@ -1,5 +1,6 @@
 //! Train a small CNN to classify noisy horizontal and vertical lines.
 //! Run with `cargo run --release --example vision`.
+mod common;
 use rstorch::prelude::*;
 
 fn images() -> (Tensor, Tensor) {
@@ -22,6 +23,7 @@ fn images() -> (Tensor, Tensor) {
 }
 
 fn main() -> Result<(), String> {
+    let device = common::device()?;
     manual_seed(7);
     let mut model = nn::Sequential::new()
         .add(nn::Conv2d::new(1, 8, 3).padding(1))
@@ -30,11 +32,12 @@ fn main() -> Result<(), String> {
         .add(nn::MaxPool2d::new(2))
         .add(nn::Flatten::new())
         .add(nn::Linear::new(8 * 4 * 4, 2, true));
+    model.to(device)?;
     let mut optimizer = optim::Adam::new(model.parameters(), 0.02);
     for step in 0..40 {
         let (x, labels) = images();
-        let logits = model.apply(&x)?;
-        let loss = nn::functional::cross_entropy_loss(&logits, &labels);
+        let logits = model.apply(&x.to(device)?)?;
+        let loss = nn::functional::cross_entropy_loss(&logits, &labels.to(device)?);
         optimizer.zero_grad();
         loss.backward();
         optimizer.step();
@@ -45,7 +48,7 @@ fn main() -> Result<(), String> {
 
     model.eval();
     let (x, labels) = images();
-    let scores = no_grad(|| model.apply(&x))?;
+    let scores = no_grad(|| model.apply(&x.to(device)?))?;
     let correct = scores
         .argmax(-1)
         .into_iter()
