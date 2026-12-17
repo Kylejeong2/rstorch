@@ -1,5 +1,9 @@
 name: Rust
-on: [push, pull_request]
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -7,6 +11,7 @@ permissions:
 jobs:
   test:
     strategy:
+      fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
@@ -17,6 +22,12 @@ jobs:
       - run: cargo +stable clippy --locked --all-features --all-targets -- -D warnings
       - run: cargo +stable test --locked
       - run: cargo +stable test --locked --release --all-features
+      - name: Compile all CUDA kernels with NVRTC without a driver
+        if: runner.os == 'Linux'
+        run: |
+          python3 -m pip install --target "$RUNNER_TEMP/nvrtc" --no-deps nvidia-cuda-nvrtc-cu12==12.6.85
+          export LD_LIBRARY_PATH="$RUNNER_TEMP/nvrtc/nvidia/cuda_nvrtc/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          cargo +stable test --locked --release --all-features --lib device::cuda::tests::nvrtc_compiles_all_kernels -- --exact --ignored
       - run: cargo +stable doc --locked --all-features --no-deps
         env:
           RUSTDOCFLAGS: -D warnings
