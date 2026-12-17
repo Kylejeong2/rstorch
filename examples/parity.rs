@@ -61,10 +61,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let g = matrix(19, 17)?;
             let y = autocast(precision, || x.matmul_t(&w));
             y.backward_with_grad(&g);
+            let z = Tensor::of_slice(&[-1.1726, 0.1348, 0.7942, 2.0158, 3.71, -4.021])
+                .reshape(&[2, 3])
+                .to(device)?
+                .with_grad();
+            let bias = Tensor::of_slice(&[1.391, 0.1728, 1.066])
+                .to(device)?
+                .with_grad();
+            let activated = autocast(precision, || ((&z + &bias).silu() * &bias).gelu());
+            activated.sum_all().backward();
             println!(
                 "{}",
                 json!({
-                    "product": y.to_vec(), "dx": x.grad().unwrap().to_vec(), "dw": w.grad().unwrap().to_vec()
+                    "product": y.to_vec(), "dx": x.grad().unwrap().to_vec(), "dw": w.grad().unwrap().to_vec(),
+                    "activated": activated.to_vec(), "dz": z.grad().unwrap().to_vec(), "db": bias.grad().unwrap().to_vec()
                 })
             );
         }

@@ -25,6 +25,7 @@ fn spawn_workers(case: &str, world_size: usize) {
                 .command(&executable, rank, world_size)
                 .env("RSTORCH_TEST_CASE", case)
                 .args(["--exact", "process_worker", "--ignored", "--nocapture"])
+                .stdout(std::process::Stdio::null())
                 .spawn()
                 .unwrap()
         })

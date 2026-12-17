@@ -15,7 +15,7 @@ from torch import nn
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--device", choices=("cpu", "metal", "cuda"), default="cpu")
-    parser.add_argument("--mixed", action="store_true", help="also check FP16 and BF16 products and gradients")
+    parser.add_argument("--mixed", action="store_true", help="also check FP16 and BF16 products, activations and gradients")
     args = parser.parse_args()
     features = [] if args.device == "cpu" else ["--features", args.device]
     torch.manual_seed(42)
@@ -81,6 +81,20 @@ def main():
             y = x @ w.T
             y.backward(operand(19, 17))
             for name, tensor in [("product", y), ("dx", x.grad), ("dw", w.grad)]:
+                check(f"{dtype} {name}", rust[name], tensor)
+
+            # Explicit quantization has an identity derivative. Keep the backward
+            # pass in FP32, including gradients through the broadcast operand.
+            def rounded(v):
+                return v + (v.to(dtype).float() - v).detach()
+
+            z = torch.tensor([[-1.1726, 0.1348, 0.7942], [2.0158, 3.71, -4.021]], requires_grad=True)
+            bias = torch.tensor([1.391, 0.1728, 1.066], requires_grad=True)
+            added = rounded(rounded(z) + rounded(bias))
+            gated = rounded(rounded(nn.functional.silu(added)) * rounded(bias))
+            activated = rounded(nn.functional.gelu(gated))
+            activated.sum().backward()
+            for name, tensor in [("activated", activated), ("dz", z.grad), ("db", bias.grad)]:
                 check(f"{dtype} {name}", rust[name], tensor)
 
     print(f"Passed 5 rstorch {args.device} AdamW steps against PyTorch {torch.__version__} on CPU")
