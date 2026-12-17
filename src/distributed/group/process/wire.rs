@@ -159,8 +159,8 @@ pub(super) trait Peer {
         let mut scratch = vec![0u8; BLOCK];
         for tensor in row {
             for chunk in tensor.host().chunks(BLOCK / 4) {
-                for (x, bytes) in chunk.iter().zip(scratch.chunks_exact_mut(4)) {
-                    bytes.copy_from_slice(&x.to_le_bytes());
+                for (x, bytes) in chunk.iter().zip(scratch.as_chunks_mut::<4>().0) {
+                    *bytes = x.to_le_bytes();
                 }
                 self.send(&scratch[..std::mem::size_of_val(chunk)], deadline)?;
             }
@@ -178,8 +178,8 @@ pub(super) trait Peer {
         for tensor in row {
             for chunk in tensor.cpu_mut().chunks_mut(BLOCK / 4) {
                 self.receive(&mut scratch[..std::mem::size_of_val(chunk)], deadline)?;
-                for (x, bytes) in chunk.iter_mut().zip(scratch.chunks_exact(4)) {
-                    let y = f32::from_le_bytes(bytes.try_into().unwrap());
+                for (x, bytes) in chunk.iter_mut().zip(scratch.as_chunks::<4>().0) {
+                    let y = f32::from_le_bytes(*bytes);
                     *x = if add { *x + y } else { y };
                 }
             }

@@ -274,11 +274,21 @@ impl Session {
                 self.0.fetch_sub(1, Ordering::Release);
             }
         }
-        self.active
-            .fetch_update(Ordering::Acquire, Ordering::Relaxed, |n| {
-                (n < self.config.max_in_flight).then(|| n + 1)
-            })
-            .map_err(|_| Error::Busy)?;
+        let mut active = self.active.load(Ordering::Relaxed);
+        loop {
+            if active >= self.config.max_in_flight {
+                return Err(Error::Busy);
+            }
+            match self.active.compare_exchange_weak(
+                active,
+                active + 1,
+                Ordering::Acquire,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(current) => active = current,
+            }
+        }
         let _permit = Permit(&self.active);
         if !input.iter().all(|x| x.is_finite()) {
             return Err(Error::InvalidInput);
