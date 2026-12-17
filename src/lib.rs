@@ -6,6 +6,7 @@ pub mod distributed;
 pub mod linalg;
 pub mod nn;
 pub mod optim;
+pub mod sparse;
 pub mod tensor;
 pub mod torchvision;
 pub mod utils;
