@@ -1,7 +1,7 @@
 """Run the committed CUDA/NCCL tests on a short-lived pair of NVIDIA GPUs.
 
 Run from the repository root with an explicitly selected personal Modal profile.
-Only the committed Rust sources, manifests, README, tests and examples are sent.
+Only the committed Rust sources, manifests, README, tests, comparison scripts and examples are sent.
 Building runs on CPU. The GPU job has a five-minute deadline and no retries.
 """
 import os
@@ -16,6 +16,7 @@ import modal
 def check():
     import os
     import subprocess
+    import sys
 
     os.chdir("/rstorch")
     os.environ["RUST_BACKTRACE"] = "1"
@@ -38,6 +39,8 @@ def check():
     for _ in range(2):
         for mode in ("cuda", "nccl"):
             run("target/release/examples/multi_process", mode)
+    run(sys.executable, "scripts/parity.py", "--device", "cuda", "--mixed")
+    run(sys.executable, "scripts/upstream.py", "--device", "cuda", "--offline", "--strict")
 
 
 def main():
@@ -51,7 +54,12 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         archive = Path(tmp) / "source.tar"
         subprocess.run(["git", "archive", "--format=tar", "-o", str(archive), revision,
-                        "Cargo.toml", "Cargo.lock", "README.md", "src", "examples", "tests"], check=True)
+                        "Cargo.toml", "Cargo.lock", "README.md", "src", "examples", "tests",
+                        "scripts/parity.py", "scripts/upstream.py", "scripts/upstream-requirements.txt"],
+                       check=True)
+        requirements = subprocess.check_output(
+            ["git", "show", f"{revision}:scripts/upstream-requirements.txt"], text=True
+        ).splitlines()
         image = (
             modal.Image.from_registry("rust:1.96.0-slim-bookworm", add_python="3.12")
             .pip_install("nvidia-cuda-nvrtc-cu12==12.6.85", "nvidia-cublas-cu12==12.6.4.1",
@@ -62,11 +70,15 @@ def main():
                 "test -f \"$so\" && ln -s \"$so\" /usr/local/lib/lib$lib.so || exit 1; done; "
                 "echo /opt/cuda/nvidia/*/lib | tr ' ' '\\n' >/etc/ld.so.conf.d/cuda.conf; ldconfig"
             )
+            .pip_install("torch==2.15.0+cpu", extra_index_url="https://download.pytorch.org/whl/cpu")
+            .pip_install(*requirements, "safetensors==0.8.0")
             .add_local_file(archive, "/tmp/source.tar", copy=True)
             .run_commands(
                 "mkdir /rstorch && cd /rstorch && tar xf /tmp/source.tar && "
+                "python -u scripts/upstream.py --list >/dev/null && "
                 "cargo test --locked --release --features nccl --lib --tests --no-run && "
-                "cargo build --locked --release --features nccl --examples"
+                "cargo build --locked --release --features nccl --examples && "
+                "cargo build --locked --release --features cuda --example parity --example upstream"
             )
         )
         worker = app.function(

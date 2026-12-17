@@ -4,6 +4,7 @@ use rstorch::prelude::*;
 use rstorch::{
     amp::{autocast, Precision},
     autograd::hessian_vector_product,
+    inference::{Session, SessionConfig},
 };
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -49,6 +50,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         opt.step();
     }
     model.save(&output)?;
+    let mut config = SessionConfig::new(&[8], &[4], 32, 4);
+    config.device = device;
+    let session = Session::new(model, config)?;
+    let request = (Tensor::arange(256) / 128. - 1.).to_vec();
+    println!("{}", json!({"scores": session.predict(&request)?}));
     if args.next().as_deref() == Some("--mixed") {
         for precision in [Precision::F16, Precision::BF16] {
             device.check_precision(precision)?;

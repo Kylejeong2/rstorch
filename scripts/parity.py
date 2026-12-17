@@ -39,7 +39,7 @@ def main():
             ["cargo", "run", "--release", "--locked", *features, "--example", "parity",
              "--", before, after, *(["--mixed"] if args.mixed else [])], text=True, env={**os.environ, "RSTORCH_DEVICE": args.device}
         ).splitlines()
-        assert len(rows) == (7 if args.mixed else 5)
+        assert len(rows) == (8 if args.mixed else 6)
         for step, row in enumerate(rows[:5]):
             rust = json.loads(row)
             optimizer.zero_grad()
@@ -65,11 +65,15 @@ def main():
         for name, param in model.state_dict().items():
             check("updated weights", updated[name], param)
         model.load_state_dict(updated, strict=True)
+        model.eval()
+        with torch.no_grad():
+            request = torch.arange(256).float().view(32, 8) / 128 - 1
+            check("service scores", json.loads(rows[5])["scores"], model(request))
 
     if args.mixed:
         # Mirror rstorch's FP32 output and accumulation policy in PyTorch.
         # The saved input and upstream operands are rounded before each product.
-        for row, dtype in zip(rows[5:], (torch.float16, torch.bfloat16)):
+        for row, dtype in zip(rows[6:], (torch.float16, torch.bfloat16)):
             rust = json.loads(row)
 
             def operand(m, n):

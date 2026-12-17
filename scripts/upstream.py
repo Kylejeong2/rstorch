@@ -321,6 +321,8 @@ def main():
         raise SystemExit("--strict requires all OpInfo samples for each selected test")
     CACHE.mkdir(parents=True, exist_ok=True)
     inventory = {row[0](row[1]).id(): row for row in cases(args.offline)}
+    if args.strict and len(inventory) != 174:
+        raise SystemExit(f"Expected 174 generated selectors for the pinned suite, got {len(inventory)}")
     selected = {}
     for pattern in args.select or ["*"]:
         matches = fnmatch.filter(inventory, pattern)
