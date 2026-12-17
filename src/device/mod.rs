@@ -1,11 +1,14 @@
 //! Explicit device selection. Enabling a feature never changes the default device.
-//! Accelerators use their default adapter and retain allocations across operations.
+//! CUDA adapters are addressed by ordinal. Metal uses the default adapter.
+use crate::amp::Precision;
 use std::{fmt, str::FromStr, sync::Arc};
 
 #[cfg(feature = "cuda")]
 mod cuda;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 mod metal;
+#[cfg(feature = "nccl")]
+pub(crate) mod nccl;
 
 thread_local! {
     static DOWNLOADED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
@@ -18,12 +21,12 @@ pub fn readback_bytes() -> u64 {
     DOWNLOADED.get()
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Hash)]
 pub enum Device {
     #[default]
     Cpu,
     Metal,
-    Cuda,
+    CudaAt(usize),
 }
 
 impl FromStr for Device {
@@ -33,23 +36,56 @@ impl FromStr for Device {
             "cpu" => Ok(Self::Cpu),
             "metal" | "mps" | "mps:0" => Ok(Self::Metal),
             "cuda" | "cuda:0" => Ok(Self::Cuda),
-            _ => Err(format!("unsupported device {s:?}")),
+            _ => s
+                .strip_prefix("cuda:")
+                .filter(|index| index.bytes().all(|c| c.is_ascii_digit()))
+                .and_then(|index| index.parse().ok())
+                .map(Self::cuda)
+                .ok_or_else(|| format!("unsupported device {s:?}")),
         }
     }
 }
 
 impl fmt::Display for Device {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.name())
+        f.write_str(&self.name())
+    }
+}
+
+// Keep comparisons against the original public device names working.
+impl PartialEq<&str> for Device {
+    fn eq(&self, other: &&str) -> bool {
+        match self {
+            Self::Cpu => *other == "cpu",
+            Self::Metal => *other == "metal",
+            Self::CudaAt(i) => other.strip_prefix("cuda:").and_then(|s| s.parse().ok()) == Some(*i),
+        }
     }
 }
 
 impl Device {
-    pub const fn name(self) -> &'static str {
+    /// The default CUDA adapter.
+    #[allow(non_upper_case_globals)]
+    pub const Cuda: Self = Self::CudaAt(0);
+
+    pub const fn cuda(ordinal: usize) -> Self {
+        Self::CudaAt(ordinal)
+    }
+
+    /// Visible NVIDIA adapters in CUDA runtime order.
+    pub fn cuda_count() -> Result<usize, String> {
+        #[cfg(feature = "cuda")]
+        return cuda::Buffer::device_count();
+        #[cfg(not(feature = "cuda"))]
+        Err(Self::Cuda.unavailable())
+    }
+
+    pub fn name(self) -> std::borrow::Cow<'static, str> {
         match self {
-            Self::Cpu => "cpu",
-            Self::Metal => "metal",
-            Self::Cuda => "cuda:0",
+            Self::Cpu => "cpu".into(),
+            Self::Metal => "metal".into(),
+            Self::Cuda => "cuda:0".into(),
+            Self::CudaAt(i) => format!("cuda:{i}").into(),
         }
     }
 
@@ -58,18 +94,52 @@ impl Device {
         Storage::upload(self, Vec::new()).map(drop)
     }
 
+    /// Check a small product, including compilation and execution of the
+    /// requested mixed-precision kernel, before starting training.
+    pub fn check_precision(self, precision: Precision) -> Result<(), String> {
+        if precision == Precision::F32 || self == Self::Cpu {
+            return self.check();
+        }
+        #[cfg(any(feature = "cuda", all(feature = "metal", target_os = "macos")))]
+        {
+            let spec = Gemm {
+                m: 1,
+                k: 1,
+                n: 1,
+                batch: 1,
+                trans_a: false,
+                trans_b: false,
+                broadcast_a: false,
+                broadcast_b: false,
+            };
+            let bf16 = precision == Precision::BF16;
+            match Storage::upload(self, vec![1.])? {
+                Storage::Cpu(_) => unreachable!(),
+                #[cfg(feature = "cuda")]
+                Storage::Cuda(b, _) => {
+                    b.matmul_cast(&b, spec, bf16)?;
+                }
+                #[cfg(all(feature = "metal", target_os = "macos"))]
+                Storage::Metal(b, _) => {
+                    b.matmul_cast(&b, spec, bf16)?;
+                }
+            }
+        }
+        self.synchronize()
+    }
+
     pub fn is_available(self) -> bool {
         self.check().is_ok()
     }
 
-    /// Wait for all previously submitted work on the default adapter.
+    /// Wait for all previously submitted work on this adapter.
     pub fn synchronize(self) -> Result<(), String> {
         match self {
             Self::Cpu => Ok(()),
             #[cfg(all(feature = "metal", target_os = "macos"))]
             Self::Metal => metal::Buffer::synchronize(),
             #[cfg(feature = "cuda")]
-            Self::Cuda => cuda::Buffer::synchronize(),
+            Self::CudaAt(i) => cuda::Buffer::synchronize_on(i),
             #[allow(unreachable_patterns)]
             _ => Err(self.unavailable()),
         }
@@ -166,8 +236,8 @@ impl Storage {
                 values.len(),
             )),
             #[cfg(feature = "cuda")]
-            Device::Cuda => Ok(Self::Cuda(
-                Arc::new(cuda::Buffer::upload(&values)?),
+            Device::CudaAt(i) => Ok(Self::Cuda(
+                Arc::new(cuda::Buffer::upload_on(i, &values)?),
                 values.len(),
             )),
             #[allow(unreachable_patterns)]
@@ -180,7 +250,7 @@ impl Storage {
             #[cfg(all(feature = "metal", target_os = "macos"))]
             Self::Metal(..) => Device::Metal,
             #[cfg(feature = "cuda")]
-            Self::Cuda(..) => Device::Cuda,
+            Self::Cuda(b, _) => Device::cuda(b.ordinal()),
         }
     }
     pub fn len(&self) -> usize {
@@ -286,7 +356,15 @@ impl Storage {
         }
         dispatch!(self, rhs, self.len(), |a, b| a.map(b, op, scalar))
     }
-    pub fn matmul(&self, rhs: &Self, spec: Gemm) -> Self {
+    pub fn quantize(&self, precision: Precision) -> Self {
+        if precision == Precision::F32 || self.len() == 0 {
+            return self.clone();
+        }
+        dispatch!(self, None, self.len(), |a, _b| a
+            .quantize(precision == Precision::BF16))
+    }
+
+    pub fn matmul(&self, rhs: &Self, spec: Gemm, precision: Precision) -> Self {
         let Gemm {
             m,
             k,
@@ -298,8 +376,10 @@ impl Storage {
         } = spec;
         assert_eq!(self.len(), m * k * if broadcast_a { 1 } else { batch });
         assert_eq!(rhs.len(), k * n * if broadcast_b { 1 } else { batch });
-        dispatch!(self, Some(rhs), m * n * batch, |a, b| a
-            .matmul(b.unwrap(), spec))
+        dispatch!(self, Some(rhs), m * n * batch, |a, b| match precision {
+            Precision::F32 => a.matmul(b.unwrap(), spec),
+            _ => a.matmul_cast(b.unwrap(), spec, precision == Precision::BF16),
+        })
     }
     pub fn sum(&self, outer: usize, width: usize, inner: usize) -> Self {
         assert_eq!(self.len(), outer * width * inner);

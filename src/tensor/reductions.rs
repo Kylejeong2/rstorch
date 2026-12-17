@@ -1,4 +1,5 @@
 use super::{axis, numel, Node, Tensor};
+use crate::autograd::Rule;
 use std::sync::Arc;
 
 // Independent lanes allow SIMD and keep long sums accurate.
@@ -59,12 +60,15 @@ impl Tensor {
     }
     fn total(&self, scale: f32) -> Self {
         if self.device != "cpu" && self.numel > 0 {
-            return self.gpu_reduce(&[], 1, self.numel, 1, scale);
+            return self
+                .gpu_reduce(&[], 1, self.numel, 1, scale)
+                .with_rule(Rule::Reduce(None, scale));
         }
         let len = self.numel;
         Self::from_op(vec![sum(&self.data()) * scale], &[], &[self], move |g| {
             vec![vec![g[0] * scale; len]]
         })
+        .with_rule(Rule::Reduce(None, scale))
     }
     pub fn mean(&self, dim: Option<i32>) -> Self {
         dim.map_or_else(|| self.mean_all(), |i| self.mean_dim(i, false))
@@ -93,7 +97,9 @@ impl Tensor {
         let (shape, lanes) = self.reduction(dim, keepdim);
         if self.device != "cpu" && self.numel > 0 && lanes.inner <= 1 << 24 {
             let scale = if mean { 1. / lanes.width as f32 } else { 1. };
-            return self.gpu_reduce(&shape, lanes.outer, lanes.width, lanes.inner, scale);
+            return self
+                .gpu_reduce(&shape, lanes.outer, lanes.width, lanes.inner, scale)
+                .with_rule(Rule::Reduce(Some(dim), scale));
         }
         let x = self.data();
         let len = x.len();
@@ -119,6 +125,7 @@ impl Tensor {
             });
             vec![dx]
         })
+        .with_rule(Rule::Reduce(Some(dim), scale))
     }
 
     /// Values and indices. Indices follow row-major output order, ties select the first.
@@ -159,12 +166,18 @@ impl Tensor {
             out[i] = best;
         });
         let len = x.len();
-        let saved = ids.clone();
+        let mut offsets = ids.clone();
+        lanes.each(|i, start| offsets[i] = start + ids[i] * lanes.inner);
+        let offsets: Arc<[usize]> = offsets.into();
+        let saved = offsets.clone();
         let values = Self::from_op(out, &shape, &[self], move |g| {
             let mut dx = vec![0.; len];
-            lanes.each(|i, start| dx[start + saved[i] * lanes.inner] = g[i]);
+            for (&index, &value) in saved.iter().zip(g) {
+                dx[index] = value;
+            }
             vec![dx]
-        });
+        })
+        .with_rule(Rule::Select(offsets, 1));
         (values, ids)
     }
 
@@ -183,6 +196,7 @@ impl Tensor {
         // Standard deviation has zero subgradient on constant lanes.
         self.var_dim(dim, correction, keepdim)
             .unary(f32::sqrt, |x| if x == 0. { 0. } else { 0.5 / x.sqrt() })
+            .with_rule(Rule::StdSqrt)
     }
 
     pub fn softmax(&self, dim: i32) -> Self {
@@ -194,7 +208,9 @@ impl Tensor {
     fn normalized_exp(&self, dim: i32, log: bool) -> Self {
         let (_, lanes) = self.reduction(dim, true);
         if self.device != "cpu" && self.numel > 0 && lanes.inner == 1 {
-            return self.gpu_softmax(lanes.width, log);
+            return self
+                .gpu_softmax(lanes.width, log)
+                .with_rule(Rule::Softmax(dim, log));
         }
         let x = self.data();
         let mut out = vec![0.; self.numel];
@@ -252,6 +268,7 @@ impl Tensor {
             self.shape(),
             node,
         )
+        .with_rule(Rule::Softmax(dim, log))
     }
 }
 
@@ -286,6 +303,7 @@ impl Tensor {
                 .map(|&x| if tied(x) { scale } else { 0. })
                 .collect()]
         })
+        .with_rule(Rule::Extreme(v))
     }
 
     pub fn logsumexp(&self, dim: i32, keepdim: bool) -> Self {
@@ -328,6 +346,7 @@ impl Tensor {
             });
             vec![dx]
         })
+        .with_rule(Rule::Logsumexp(dim))
     }
 
     pub fn cumsum(&self, dim: i32) -> Self {
@@ -348,6 +367,7 @@ impl Tensor {
         Self::from_op(scan(&self.data(), false), self.shape(), &[self], move |g| {
             vec![scan(g, true)]
         })
+        .with_rule(Rule::Cumsum(dim))
     }
 
     /// Product along one axis. Prefix and suffix products keep derivatives
@@ -379,6 +399,7 @@ impl Tensor {
             });
             vec![dx]
         })
+        .with_rule(Rule::Prod(dim))
     }
 
     /// Return the best k values in sorted order and their indices within each lane.

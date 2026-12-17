@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 #![deny(unsafe_op_in_unsafe_fn)]
+pub mod amp;
 pub mod autograd;
 pub mod device;
 pub mod distributed;

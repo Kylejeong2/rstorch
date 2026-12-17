@@ -285,6 +285,8 @@ impl Tensor {
             }
         }
         let ((a, left_t), (b, right_t)) = (self.matrix_data(), rhs.matrix_data());
+        let precision = crate::amp::current_precision();
+        let (a, b) = (precision.operand(a), precision.operand(b));
         let (plan, shape) = Product::new(self.shape(), rhs.shape(), transpose, left_t, right_t);
         let (m, n, k) = (plan.m, plan.n, plan.k);
         let out = plan.forward(&a, &b, bias, numel(&shape));
@@ -298,8 +300,15 @@ impl Tensor {
             move |grad| {
                 let mut da = vec![0.; if ga { a.len() } else { 0 }];
                 let mut db = vec![0.; if gb { b.len() } else { 0 }];
+                let rounded;
+                let upstream = if precision == crate::amp::Precision::F32 {
+                    grad
+                } else {
+                    rounded = precision.round(grad);
+                    &rounded
+                };
                 plan.matrices(&a, &b, |left, right, i, j, o| {
-                    let g = Matrix::new(&grad[o..o + m * n], m, n);
+                    let g = Matrix::new(&upstream[o..o + m * n], m, n);
                     if ga {
                         g.mul_into(right.t(), &mut da[i..i + m * k], true);
                     }
@@ -325,5 +334,6 @@ impl Tensor {
                 }
             },
         )
+        .with_rule(crate::autograd::Rule::Matmul(transpose, precision))
     }
 }

@@ -1,6 +1,9 @@
 //! Reverse-mode automatic differentiation. A graph lives as long as its outputs.
 //! Gradients accumulate on leaves between calls to `backward` and `zero_grad`.
 pub mod functions;
+mod higher;
+pub(crate) use higher::Rule;
+pub use higher::{grad_create_graph, hessian_vector_product};
 
 use crate::{device::Storage, Tensor};
 use std::cell::Cell;
@@ -35,12 +38,32 @@ pub fn with_grad<T>(f: impl FnOnce() -> T) -> T {
 
 type Backward = dyn Fn(&Storage) -> Vec<Storage> + Send + Sync;
 
+/// Keep value snapshots separate from graph identity. Replacing a parameter
+/// after forward must not change the derivative of that forward pass.
+pub(crate) struct Edge {
+    pub tensor: Tensor,
+    saved: Storage,
+}
+
+impl Edge {
+    fn new(parent: &Tensor) -> Self {
+        let mut tensor = parent.clone();
+        tensor.requires_grad = parent.requires_grad();
+        Self {
+            tensor,
+            saved: parent.raw_storage(),
+        }
+    }
+}
+
 pub(crate) struct Node {
-    pub parents: Vec<Option<Tensor>>,
+    pub parents: Vec<Edge>,
     pub backward: Box<Backward>,
+    pub rule: Rule,
 }
 
 impl Node {
+    #[track_caller]
     pub fn record(
         parents: &[&Tensor],
         backward: impl Fn(&[f32]) -> Vec<Vec<f32>> + Send + Sync + 'static,
@@ -49,16 +72,16 @@ impl Node {
             backward(&g.host()).into_iter().map(Storage::from).collect()
         })
     }
+    #[track_caller]
     pub fn native(
         parents: &[&Tensor],
         backward: impl Fn(&Storage) -> Vec<Storage> + Send + Sync + 'static,
     ) -> Option<Self> {
+        let source = std::panic::Location::caller();
         (is_grad_enabled() && parents.iter().any(|t| t.requires_grad())).then(|| Self {
-            parents: parents
-                .iter()
-                .map(|t| t.requires_grad().then(|| (*t).clone()))
-                .collect(),
+            parents: parents.iter().map(|t| Edge::new(t)).collect(),
             backward: Box::new(backward),
+            rule: Rule::Unsupported(source),
         })
     }
 }
@@ -112,21 +135,7 @@ fn traverse(root: &Tensor, seed: Storage, mut visit: impl FnMut(&Tensor, Storage
         root.requires_grad(),
         "backward requires a tensor that tracks gradients"
     );
-    // Iterative postorder handles deep graphs and repeated edges such as x * x.
-    let mut order = Vec::new();
-    let mut visited = HashSet::new();
-    let mut stack = vec![(root, false)];
-    while let Some((t, expanded)) = stack.pop() {
-        if expanded {
-            order.push(t);
-        } else if visited.insert(t.id()) {
-            stack.push((t, true));
-            if let Some(node) = &t.node {
-                stack.extend(node.parents.iter().flatten().map(|p| (p, false)));
-            }
-        }
-    }
-
+    let order = postorder(root);
     let mut pending = HashMap::from([(root.id(), seed.on(root.device_type()).unwrap())]);
     for t in order.into_iter().rev() {
         let grad = pending.remove(&t.id()).expect("missing upstream gradient");
@@ -137,8 +146,11 @@ fn traverse(root: &Tensor, seed: Storage, mut visit: impl FnMut(&Tensor, Storage
                 node.parents.len(),
                 "wrong number of input gradients"
             );
-            for (parent, g) in node.parents.iter().zip(grads) {
-                let Some(parent) = parent else { continue };
+            for (edge, g) in node.parents.iter().zip(grads) {
+                let parent = &edge.tensor;
+                if !parent.requires_grad {
+                    continue;
+                }
                 assert_eq!(g.len(), parent.numel, "wrong input gradient size");
                 let g = g.on(parent.device_type()).unwrap();
                 pending
@@ -149,4 +161,28 @@ fn traverse(root: &Tensor, seed: Storage, mut visit: impl FnMut(&Tensor, Storage
         }
         visit(t, grad);
     }
+}
+
+fn postorder(root: &Tensor) -> Vec<&Tensor> {
+    // Iterative postorder handles deep graphs and repeated edges such as x * x.
+    let mut order = Vec::new();
+    let mut visited = HashSet::new();
+    let mut stack = vec![(root, false)];
+    while let Some((t, expanded)) = stack.pop() {
+        if expanded {
+            order.push(t);
+        } else if visited.insert(t.id()) {
+            stack.push((t, true));
+            if let Some(node) = &t.node {
+                stack.extend(
+                    node.parents
+                        .iter()
+                        .filter(|p| p.tensor.requires_grad)
+                        .map(|p| (&p.tensor, false)),
+                );
+            }
+        }
+    }
+
+    order
 }

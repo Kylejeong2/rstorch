@@ -1,11 +1,14 @@
-//! CUDA device 0, one shared stream, immutable resident buffers. cuBLAS operates
+//! One nonblocking stream and cuBLAS handle per CUDA adapter. cuBLAS operates
 //! directly on row-major data via the identity (AB)ᵀ = BᵀAᵀ.
 use super::{Gemm, Op};
 use cudarc::{
     cublas::{
         self, sys::cublasOperation_t::*, CudaBlas, Gemm as _, GemmConfig, StridedBatchedConfig,
     },
-    driver::{self, CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg},
+    driver::{
+        self, CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, DevicePtrMut,
+        LaunchConfig, PushKernelArg,
+    },
     nvrtc,
 };
 use std::sync::{Arc, OnceLock};
@@ -20,21 +23,43 @@ struct Runtime {
     sum_blocks: CudaFunction,
     softmax: CudaFunction,
     adam: CudaFunction,
+    cast: CudaFunction,
+    quantize: CudaFunction,
+    supports_bf16: bool,
 }
 
 fn error(e: impl std::fmt::Debug) -> String {
     format!("CUDA error {e:?}")
 }
 
-impl Runtime {
-    fn new() -> Result<Self, String> {
-        // cudarc's lazy symbol loader panics on missing libraries. Probe first
-        // so feature-enabled binaries can still run on CPU-only machines.
-        // SAFETY: these probes load the standard NVIDIA libraries by name.
-        unsafe {
-            if !driver::sys::is_culib_present() {
+type Adapter = OnceLock<Result<Runtime, String>>;
+
+fn adapters() -> Result<&'static [Adapter], String> {
+    // CUDA ordinals are relative to CUDA_VISIBLE_DEVICES, not physical PCI IDs.
+    // The driver enumerates them once. Each adapter initializes independently.
+    static ADAPTERS: OnceLock<Result<Vec<Adapter>, String>> = OnceLock::new();
+    ADAPTERS
+        .get_or_init(|| {
+            // SAFETY: probe the driver's standard library name before cudarc
+            // attempts to resolve symbols on a machine without CUDA.
+            if !unsafe { driver::sys::is_culib_present() } {
                 return Err("CUDA driver unavailable".into());
             }
+            let count = match CudaContext::device_count() {
+                Ok(n) => usize::try_from(n).map_err(error)?,
+                Err(e) if e.0 == driver::sys::CUresult::CUDA_ERROR_NO_DEVICE => 0,
+                Err(e) => return Err(error(e)),
+            };
+            Ok((0..count).map(|_| OnceLock::new()).collect())
+        })
+        .as_deref()
+        .map_err(Clone::clone)
+}
+
+impl Runtime {
+    fn new(ordinal: usize) -> Result<Self, String> {
+        // SAFETY: probe the standard NVIDIA libraries before symbol resolution.
+        unsafe {
             if !cublas::sys::is_culib_present() {
                 return Err("CUDA requires the cuBLAS shared library".into());
             }
@@ -42,9 +67,14 @@ impl Runtime {
                 return Err("CUDA requires the NVRTC shared library".into());
             }
         }
-        let ctx = CudaContext::new(0).map_err(error)?;
-        let stream = ctx.default_stream();
-        let ptx = nvrtc::compile_ptx(KERNELS).map_err(error)?;
+        let ctx = CudaContext::new(ordinal).map_err(error)?;
+        let stream = ctx.new_stream().map_err(error)?;
+        let supports_bf16 = ctx.compute_capability().map_err(error)?.0 >= 8;
+        let options = nvrtc::CompileOptions {
+            arch: supports_bf16.then_some("compute_80"),
+            ..Default::default()
+        };
+        let ptx = nvrtc::compile_ptx_with_opts(KERNELS, options).map_err(error)?;
         let module = ctx.load_module(ptx).map_err(error)?;
         Ok(Self {
             map: module.load_function("map_values").map_err(error)?,
@@ -52,14 +82,30 @@ impl Runtime {
             sum_blocks: module.load_function("sum_blocks").map_err(error)?,
             softmax: module.load_function("softmax_rows").map_err(error)?,
             adam: module.load_function("adam_step").map_err(error)?,
+            cast: module.load_function("cast_inputs").map_err(error)?,
+            quantize: module.load_function("quantize_values").map_err(error)?,
+            supports_bf16,
             blas: CudaBlas::new(stream.clone()).map_err(error)?,
             stream,
         })
     }
 
-    fn get() -> Result<&'static Self, String> {
-        static CUDA: OnceLock<Result<Runtime, String>> = OnceLock::new();
-        CUDA.get_or_init(Self::new).as_ref().map_err(Clone::clone)
+    fn get(ordinal: usize) -> Result<&'static Self, String> {
+        let devices = adapters()?;
+        let slot = devices.get(ordinal).ok_or_else(|| {
+            format!(
+                "cuda:{ordinal} is out of range ({} visible devices)",
+                devices.len()
+            )
+        })?;
+        let runtime = slot
+            .get_or_init(|| Self::new(ordinal))
+            .as_ref()
+            .map_err(|e| format!("cuda:{ordinal} initialization failed: {e}"))?;
+        // A worker can switch devices between calls. cuBLAS and NCCL require
+        // the matching CUDA context to be current on the submitting thread.
+        runtime.stream.context().bind_to_thread().map_err(error)?;
+        Ok(runtime)
     }
 }
 
@@ -128,8 +174,49 @@ pub(crate) struct Buffer {
 }
 
 impl Buffer {
-    pub(crate) fn upload(data: &[f32]) -> Result<Self, String> {
-        let gpu = Runtime::get()?;
+    pub(crate) fn device_count() -> Result<usize, String> {
+        Ok(adapters()?.len())
+    }
+
+    pub(crate) fn ordinal(&self) -> usize {
+        self.data.ordinal()
+    }
+
+    fn ensure_local(&self, other: &Self) -> Result<(), String> {
+        if self.ordinal() != other.ordinal() {
+            return Err(format!(
+                "cannot combine buffers from cuda:{} and cuda:{} without a transfer",
+                self.ordinal(),
+                other.ordinal()
+            ));
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "nccl")]
+    pub(crate) fn stream(ordinal: usize) -> Result<Arc<CudaStream>, String> {
+        Ok(Runtime::get(ordinal)?.stream.clone())
+    }
+
+    #[cfg(feature = "nccl")]
+    pub(crate) fn slice(&self) -> &CudaSlice<f32> {
+        &self.data
+    }
+
+    #[cfg(feature = "nccl")]
+    pub(crate) fn from_slice(data: CudaSlice<f32>) -> Result<Self, String> {
+        let gpu = Runtime::get(data.ordinal())?;
+        if !Arc::ptr_eq(data.stream(), &gpu.stream) {
+            return Err("expected allocation from the selected CUDA adapter stream".into());
+        }
+        Ok(Self {
+            len: data.len(),
+            data,
+        })
+    }
+
+    pub(crate) fn upload_on(ordinal: usize, data: &[f32]) -> Result<Self, String> {
+        let gpu = Runtime::get(ordinal)?;
         let len = data.len();
         let data = if len == 0 {
             gpu.stream.alloc_zeros(1).map_err(error)?
@@ -139,26 +226,25 @@ impl Buffer {
         Ok(Self { data, len })
     }
 
-    pub(crate) fn synchronize() -> Result<(), String> {
-        Runtime::get()?.stream.synchronize().map_err(error)
+    pub(crate) fn synchronize_on(ordinal: usize) -> Result<(), String> {
+        Runtime::get(ordinal)?.stream.synchronize().map_err(error)
     }
 
     pub(crate) fn download(&self) -> Result<Vec<f32>, String> {
         if self.len == 0 {
             return Ok(vec![]);
         }
-        let values = Runtime::get()?
-            .stream
-            .clone_dtoh(&self.data)
-            .map_err(error)?;
-        Self::synchronize()?;
+        let gpu = Runtime::get(self.ordinal())?;
+        let values = gpu.stream.clone_dtoh(&self.data).map_err(error)?;
+        gpu.stream.synchronize().map_err(error)?;
         Ok(values)
     }
 
     pub(crate) fn matmul(&self, rhs: &Self, spec: Gemm) -> Result<Self, String> {
+        self.ensure_local(rhs)?;
         let cfg = layout(spec, self.len, rhs.len)?;
         let len = elements(elements(spec.m, spec.n)?, spec.batch)?;
-        let gpu = Runtime::get()?;
+        let gpu = Runtime::get(self.ordinal())?;
         if len == 0 || spec.k == 0 {
             let data = gpu.stream.alloc_zeros(len.max(1)).map_err(error)?;
             return Ok(Self { data, len });
@@ -180,10 +266,138 @@ impl Buffer {
         Ok(Self { data, len })
     }
 
-    pub(crate) fn map(&self, rhs: Option<&Self>, op: Op, scalar: f32) -> Result<Self, String> {
+    fn packed(&self, gpu: &Runtime, bf16: bool) -> Result<CudaSlice<u16>, String> {
+        let n = self.len as u64;
+        let kind = u32::from(bf16);
+        // SAFETY: the input is a nonempty local buffer with n f32 values.
+        // The cast kernel initializes one u16 for every input element.
+        let mut packed = unsafe { gpu.stream.alloc(self.len) }.map_err(error)?;
+        let mut args = gpu.stream.launch_builder(&gpu.cast);
+        args.arg(&self.data).arg(&mut packed).arg(&n).arg(&kind);
+        unsafe { args.launch(launch(self.len.div_ceil(THREADS))) }.map_err(error)?;
+        Ok(packed)
+    }
+
+    /// Round to f16 or bf16 and expand back to f32 in one device pass.
+    pub(crate) fn quantize(&self, bf16: bool) -> Result<Self, String> {
         let len = self.len;
         if len == 0 {
-            return Self::upload(&[]);
+            return Self::upload_on(self.ordinal(), &[]);
+        }
+        let gpu = Runtime::get(self.ordinal())?;
+        let n = len as u64;
+        let kind = u32::from(bf16);
+        // SAFETY: the input and output each contain n f32 values. A separate
+        // allocation preserves any forward snapshots of the original data.
+        let mut data = unsafe { gpu.stream.alloc(len) }.map_err(error)?;
+        let mut args = gpu.stream.launch_builder(&gpu.quantize);
+        args.arg(&self.data).arg(&mut data).arg(&n).arg(&kind);
+        unsafe { args.launch(launch(len.div_ceil(THREADS))) }.map_err(error)?;
+        Ok(Self { data, len })
+    }
+
+    /// Use half-width inputs with f32 accumulation and f32 output. The cast
+    /// buffers and cuBLAS work are ordered on this adapter's stream.
+    pub(crate) fn matmul_cast(&self, rhs: &Self, spec: Gemm, bf16: bool) -> Result<Self, String> {
+        use cublas::sys::{
+            cublasComputeType_t::CUBLAS_COMPUTE_32F,
+            cublasGemmAlgo_t,
+            cudaDataType_t::{CUDA_R_16BF, CUDA_R_16F, CUDA_R_32F},
+        };
+        self.ensure_local(rhs)?;
+        let cfg = layout(spec, self.len, rhs.len)?;
+        let len = elements(elements(spec.m, spec.n)?, spec.batch)?;
+        if len == 0 || spec.k == 0 {
+            return self.matmul(rhs, spec);
+        }
+        let gpu = Runtime::get(self.ordinal())?;
+        if bf16 && !gpu.supports_bf16 {
+            return Err(format!(
+                "cuda:{} requires compute capability 8.0 or newer for BF16 matmul",
+                self.ordinal()
+            ));
+        }
+
+        let left = rhs.packed(gpu, bf16)?;
+        let right = self.packed(gpu, bf16)?;
+        let dtype = if bf16 { CUDA_R_16BF } else { CUDA_R_16F };
+        let g = cfg.gemm;
+        // SAFETY: layout verified every access to both inputs. Packing keeps
+        // their element counts. Each destination is written once with beta=0.
+        let mut data = unsafe { gpu.stream.alloc::<f32>(len) }.map_err(error)?;
+        {
+            let (a, _read_a) = left.device_ptr(&gpu.stream);
+            let (b, _read_b) = right.device_ptr(&gpu.stream);
+            let (c, _write_c) = data.device_ptr_mut(&gpu.stream);
+            let handle = *gpu.blas.handle();
+            let alpha = std::ptr::from_ref(&g.alpha).cast();
+            let beta = std::ptr::from_ref(&g.beta).cast();
+            // SAFETY: the stream guards keep pointers live and order the
+            // packed allocations' release after cuBLAS consumes them. The
+            // handle uses the default host pointer mode for alpha and beta.
+            unsafe {
+                if cfg.batch_size == 1 {
+                    cublas::result::gemm_ex(
+                        handle,
+                        g.transa,
+                        g.transb,
+                        g.m,
+                        g.n,
+                        g.k,
+                        alpha,
+                        a as *const _,
+                        dtype,
+                        g.lda,
+                        b as *const _,
+                        dtype,
+                        g.ldb,
+                        beta,
+                        c as *mut _,
+                        CUDA_R_32F,
+                        g.ldc,
+                        CUBLAS_COMPUTE_32F,
+                        cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+                    )
+                } else {
+                    cublas::result::gemm_strided_batched_ex(
+                        handle,
+                        g.transa,
+                        g.transb,
+                        g.m,
+                        g.n,
+                        g.k,
+                        alpha,
+                        a as *const _,
+                        dtype,
+                        g.lda,
+                        cfg.stride_a,
+                        b as *const _,
+                        dtype,
+                        g.ldb,
+                        cfg.stride_b,
+                        beta,
+                        c as *mut _,
+                        CUDA_R_32F,
+                        g.ldc,
+                        cfg.stride_c,
+                        cfg.batch_size,
+                        CUBLAS_COMPUTE_32F,
+                        cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+                    )
+                }
+            }
+            .map_err(error)?;
+        }
+        Ok(Self { data, len })
+    }
+
+    pub(crate) fn map(&self, rhs: Option<&Self>, op: Op, scalar: f32) -> Result<Self, String> {
+        let len = self.len;
+        if let Some(other) = rhs {
+            self.ensure_local(other)?;
+        }
+        if len == 0 {
+            return Self::upload_on(self.ordinal(), &[]);
         }
         if rhs.is_some_and(|v| v.len == 0 || !len.is_multiple_of(v.len)) {
             return Err("CUDA map shape mismatch".into());
@@ -197,7 +411,7 @@ impl Buffer {
                 return Err("CUDA expand inner stride mismatch".into());
             }
         }
-        let gpu = Runtime::get()?;
+        let gpu = Runtime::get(self.ordinal())?;
         let op = op as u32;
         let (n, yn) = (len as u64, rhs.map_or(0, |v| v.len as u64));
         // SAFETY: n and yn describe the device buffers. For scalar operations
@@ -220,7 +434,7 @@ impl Buffer {
         if elements(rows, width)? != self.len {
             return Err("CUDA reduction shape mismatch".into());
         }
-        let gpu = Runtime::get()?;
+        let gpu = Runtime::get(self.ordinal())?;
         if self.len == 0 {
             let data = gpu.stream.alloc_zeros(rows.max(1)).map_err(error)?;
             return Ok(Self { data, len: rows });
@@ -269,14 +483,21 @@ impl Buffer {
         params: [f32; 8],
     ) -> Result<(Self, Self, Self), String> {
         let len = self.len;
+        for input in [grad, first, second] {
+            self.ensure_local(input)?;
+        }
         if [grad, first, second].iter().any(|b| b.len != len) {
             return Err("CUDA Adam buffer length mismatch".into());
         }
         if len == 0 {
-            return Ok((Self::upload(&[])?, Self::upload(&[])?, Self::upload(&[])?));
+            return Ok((
+                Self::upload_on(self.ordinal(), &[])?,
+                Self::upload_on(self.ordinal(), &[])?,
+                Self::upload_on(self.ordinal(), &[])?,
+            ));
         }
 
-        let gpu = Runtime::get()?;
+        let gpu = Runtime::get(self.ordinal())?;
         let n = len as u64;
         // SAFETY: all four inputs contain n f32 elements. Every thread owns a
         // disjoint set of indices and initializes all three outputs at each.
@@ -323,16 +544,19 @@ impl Buffer {
         log: bool,
     ) -> Result<Self, String> {
         let len = self.len;
+        if let Some(other) = upstream {
+            self.ensure_local(other)?;
+        }
         if upstream.is_some_and(|dy| dy.len != len) {
             return Err("CUDA softmax gradient shape mismatch".into());
         }
         if len == 0 {
-            return Self::upload(&[]);
+            return Self::upload_on(self.ordinal(), &[]);
         }
         if width == 0 || !len.is_multiple_of(width) {
             return Err("CUDA softmax row width mismatch".into());
         }
-        let gpu = Runtime::get()?;
+        let gpu = Runtime::get(self.ordinal())?;
         let rows = len / width;
         let dims = [rows as u64, width as u64];
         let flags = [u32::from(log), u32::from(upstream.is_some())];
@@ -357,26 +581,96 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "requires an NVIDIA GPU with cuBLAS and NVRTC"]
+    fn adapter_isolation_and_cast_products() -> Result<(), String> {
+        let devices = Buffer::device_count()?;
+        assert!(devices > 0);
+        assert!(Buffer::upload_on(devices, &[]).is_err());
+        assert!(Buffer::synchronize_on(devices).is_err());
+        let a = [
+            300.0, 2.1, -3.4, 1.0006, 0.1, -0.25, -1.25, 1.1, 2.125, 1.0, 2.0, 3.0,
+        ];
+        let b = [300.0, 0.0, 0.0, -0.02, 0.55, 1.01];
+        let first = Buffer::upload_on(0, &b)?;
+        for ordinal in 0..devices {
+            let rhs = Buffer::upload_on(ordinal, &b)?;
+            assert_eq!(rhs.ordinal(), ordinal);
+            assert_eq!(first.download()?, b);
+            if ordinal != 0 {
+                assert!(rhs.map(Some(&first), Op::Add, 0.0).is_err());
+            }
+            for batch in [1, 2] {
+                let spec = Gemm {
+                    m: 2,
+                    k: 3,
+                    n: 2,
+                    batch,
+                    trans_a: false,
+                    trans_b: true,
+                    broadcast_a: false,
+                    broadcast_b: batch > 1,
+                };
+                let values = &a[..batch * 6];
+                let lhs = Buffer::upload_on(ordinal, values)?;
+                if ordinal != 0 {
+                    assert!(lhs.matmul_cast(&first, spec, false).is_err());
+                }
+                for bf16 in [false, true] {
+                    let round = |x| {
+                        if bf16 {
+                            half::bf16::from_f32(x).to_f32()
+                        } else {
+                            half::f16::from_f32(x).to_f32()
+                        }
+                    };
+                    let rounded: Vec<_> = values.iter().copied().map(round).collect();
+                    assert_eq!(lhs.quantize(bf16)?.download()?, rounded);
+                    if bf16 && !Runtime::get(ordinal)?.supports_bf16 {
+                        assert!(lhs.matmul_cast(&rhs, spec, bf16).is_err());
+                        continue;
+                    }
+                    let product = lhs.matmul_cast(&rhs, spec, bf16)?;
+                    assert_eq!(product.ordinal(), ordinal);
+                    let result = product.download()?;
+                    assert_eq!(result.len(), batch * 4);
+                    assert_eq!(result[0], 90_000.0); // outside the f16 range
+                    for (i, &actual) in result.iter().enumerate() {
+                        let expected: f32 = (0..3)
+                            .map(|j| rounded[(i / 2) * 3 + j] * round(b[(i % 2) * 3 + j]))
+                            .sum();
+                        assert!((actual - expected).abs() < 1e-5 * expected.abs().max(1.0));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "requires NVIDIA's NVRTC shared library, no GPU or driver needed"]
     fn nvrtc_compiles_all_kernels() {
-        let options = nvrtc::CompileOptions {
-            arch: Some("compute_80"),
-            ..Default::default()
-        };
-        let ptx = nvrtc::compile_ptx_with_opts(KERNELS, options)
-            .expect("CUDA kernel compilation failed")
-            .to_src();
-        for name in [
-            "map_values",
-            "sum_strided",
-            "sum_blocks",
-            "softmax_rows",
-            "adam_step",
-        ] {
-            assert!(
-                ptx.contains(&format!(".entry {name}(")),
-                "missing PTX entry {name}"
-            );
+        for arch in ["compute_70", "compute_80"] {
+            let options = nvrtc::CompileOptions {
+                arch: Some(arch),
+                ..Default::default()
+            };
+            let ptx = nvrtc::compile_ptx_with_opts(KERNELS, options)
+                .expect("CUDA kernel compilation failed")
+                .to_src();
+            for name in [
+                "map_values",
+                "sum_strided",
+                "sum_blocks",
+                "softmax_rows",
+                "adam_step",
+                "cast_inputs",
+                "quantize_values",
+            ] {
+                assert!(
+                    ptx.contains(&format!(".entry {name}(")),
+                    "missing PTX entry {name} for {arch}"
+                );
+            }
         }
     }
 

@@ -161,7 +161,7 @@ impl Optimizer for SGD {
         self.velocity_cache = velocities
             .into_iter()
             .zip(&self.params.parameters)
-            .map(|(values, (_, _, p))| Tensor::from_vec_device(values, p.shape(), p.device))
+            .map(|(values, (_, _, p))| Tensor::from_vec_device(values, p.shape(), &p.device.name()))
             .collect::<Result<_, _>>()?;
         self.lr = lr;
         self.momentum = momentum;

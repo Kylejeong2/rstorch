@@ -1,8 +1,8 @@
-//! CPU collectives within one process. Each worker owns a [ProcessGroup] handle
-//! and separate model tensors. MPI and NCCL transports are unsupported.
+//! Data parallel training within one process. Each worker owns a [ProcessGroup] handle
+//! and separate model tensors. Choose host staging or direct CUDA collectives via NCCL.
 mod group;
 pub(crate) use group::Operation;
-pub use group::ProcessGroup;
+pub use group::{run_on_devices, Backend, ProcessGroup};
 
 use crate::Tensor;
 use std::env;

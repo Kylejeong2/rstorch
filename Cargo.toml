@@ -2,7 +2,7 @@
 name = "rstorch"
 version = "0.1.0"
 edition = "2021"
-description = "Dense CPU tensors, automatic differentiation and neural network training in Rust"
+description = "Tensor operations, higher-order autograd and neural network training on CPU, Metal and CUDA in Rust"
 license = "MIT"
 repository = "https://github.com/Kylejeong2/rstorch"
 
@@ -33,6 +33,7 @@ objc2-metal-performance-shaders = { version = "0.3.2", default-features = false,
 [features]
 metal = ["dep:objc2", "dep:objc2-metal", "dep:objc2-metal-performance-shaders", "dep:objc2-foundation"]
 cuda = ["dep:cudarc"]
+nccl = ["cuda", "cudarc/nccl-02022"]
 download = ["dep:reqwest", "dep:tar", "dep:zip"]
 
 # Unit tests

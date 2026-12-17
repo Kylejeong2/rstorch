@@ -1,4 +1,5 @@
 use super::{axis, elementwise::Broadcast, numel, Node, Tensor};
+use crate::autograd::Rule;
 use std::sync::{Arc, RwLock};
 
 fn strides(shape: &[usize]) -> Vec<usize> {
@@ -94,6 +95,7 @@ impl Tensor {
             Node::native(&[self], |g| vec![g.clone()]),
             None,
         )
+        .with_rule(Rule::Reshape)
     }
     /// Like reshape, with one optional inferred dimension (`-1`).
     pub fn view(&self, shape: &[isize]) -> Self {
@@ -187,6 +189,8 @@ impl Tensor {
                 .filter_map(|(&i, &size)| (size > 1).then_some(i))
                 .is_sorted();
         let saved = shape.clone();
+        let inverse: Arc<[usize]> = inverse.into();
+        let undo = inverse.clone();
         let node = Node::record(&[self], move |g| vec![permute(g, &saved, &inverse)]);
         Self::build(
             self.storage.clone(),
@@ -194,6 +198,7 @@ impl Tensor {
             node,
             (!contiguous).then_some(axes),
         )
+        .with_rule(Rule::Permute(undo))
     }
     pub fn expand(&self, shape: &[usize]) -> Self {
         numel(shape);
@@ -212,6 +217,7 @@ impl Tensor {
             });
             vec![dx]
         })
+        .with_rule(Rule::Expand)
     }
     pub fn narrow(&self, dim: i32, start: usize, length: usize) -> Self {
         let d = axis(dim, self.ndim);
@@ -294,6 +300,8 @@ impl Tensor {
                 }
             }
         }
+        let offsets: Arc<[usize]> = offsets.into();
+        let saved = offsets.clone();
         Self::from_op(out, shape, &[self], move |g| {
             let mut dx = vec![0.; len];
             for (i, &o) in offsets.iter().enumerate() {
@@ -301,6 +309,7 @@ impl Tensor {
             }
             vec![dx]
         })
+        .with_rule(Rule::Select(saved, block))
     }
     pub fn cat(inputs: &[&Self], dim: i32) -> Self {
         let first = inputs.first().expect("cat requires at least one tensor");
@@ -339,6 +348,7 @@ impl Tensor {
             }
             parts
         })
+        .with_rule(Rule::Cat(dim))
     }
     pub fn stack(inputs: &[&Self], dim: i32) -> Self {
         let expanded: Vec<_> = inputs.iter().map(|x| x.unsqueeze(dim)).collect();

@@ -130,3 +130,44 @@ extern "C" __global__ void adam_step(
         next_second[i] = v;
     }
 }
+
+// PTX conversions avoid depending on CUDA headers at runtime. Before Ampere,
+// round BF16 ties to even in integer arithmetic for explicit casts.
+__device__ unsigned short rounded_bits(float x, unsigned bf16) {
+    unsigned short result;
+    if (bf16) {
+#if __CUDA_ARCH__ >= 800
+        asm("cvt.rn.bf16.f32 %0, %1;" : "=h"(result) : "f"(x));
+#else
+        unsigned bits = __float_as_uint(x);
+        if ((bits & 0x7fffffffU) > 0x7f800000U)
+            return (bits >> 16) | 0x40U;
+        result = (bits + 0x7fffU + ((bits >> 16) & 1U)) >> 16;
+#endif
+    } else {
+        asm("cvt.rn.f16.f32 %0, %1;" : "=h"(result) : "f"(x));
+    }
+    return result;
+}
+
+// Pack cuBLAS operands without changing their physical layout or batch stride.
+extern "C" __global__ void cast_inputs(
+    const float *x, unsigned short *out, index_t n, unsigned bf16) {
+    const index_t start = index_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    for (index_t i = start; i < n; i += index_t(gridDim.x) * blockDim.x)
+        out[i] = rounded_bits(x[i], bf16);
+}
+
+extern "C" __global__ void quantize_values(
+    const float *x, float *out, index_t n, unsigned bf16) {
+    const index_t start = index_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    for (index_t i = start; i < n; i += index_t(gridDim.x) * blockDim.x) {
+        unsigned short bits = rounded_bits(x[i], bf16);
+        float value;
+        if (bf16)
+            value = __uint_as_float(unsigned(bits) << 16);
+        else
+            asm("cvt.f32.f16 %0, %1;" : "=f"(value) : "h"(bits));
+        out[i] = value;
+    }
+}

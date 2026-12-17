@@ -125,7 +125,8 @@ pub(super) fn try_mse_loss(input: &Tensor, target: &Tensor) -> Result<Tensor, St
         |x, y| (x - y).powi(2),
         |x, y| 2. * (x - y),
         |x, y| 2. * (y - x),
-    ))
+    )
+    .with_rule(crate::autograd::Rule::Mse))
 }
 
 pub fn mse_loss(input: &Tensor, target: &Tensor) -> Tensor {
@@ -146,13 +147,10 @@ pub(super) fn try_l1_loss(input: &Tensor, target: &Tensor) -> Result<Tensor, Str
             (x - y).signum()
         }
     }
-    Ok(pointwise_mean(
-        input,
-        target,
-        |x, y| (x - y).abs(),
-        sign,
-        |x, y| sign(y, x),
-    ))
+    Ok(
+        pointwise_mean(input, target, |x, y| (x - y).abs(), sign, |x, y| sign(y, x))
+            .with_rule(crate::autograd::Rule::L1),
+    )
 }
 
 pub fn l1_loss(input: &Tensor, target: &Tensor) -> Tensor {
@@ -172,7 +170,8 @@ pub(super) fn try_binary_cross_entropy_with_logits(
         |x, y| x.max(0.) - x * y + (-x.abs()).exp().ln_1p(),
         |x, y| 1. / (1. + (-x).exp()) - y,
         |x, _| -x,
-    ))
+    )
+    .with_rule(crate::autograd::Rule::BceLogits))
 }
 
 pub fn binary_cross_entropy_with_logits(input: &Tensor, target: &Tensor) -> Tensor {
@@ -232,7 +231,7 @@ pub(super) fn try_cross_entropy_loss(input: &Tensor, target: &Tensor) -> Result<
                 valid += 1;
             }
             (
-                Tensor::from_vec_device(weights, input.shape(), input.device)?,
+                Tensor::from_vec_device(weights, input.shape(), &input.device.name())?,
                 valid,
             )
         };
@@ -318,17 +317,15 @@ pub(super) fn try_cross_entropy_loss(input: &Tensor, target: &Tensor) -> Result<
     }
 
     let mean = (loss / count as f64) as f32;
-    Ok(Tensor::from_op(
-        vec![mean],
-        &[1],
-        &[input, target],
-        move |grad| {
+    Ok(
+        Tensor::from_op(vec![mean], &[1], &[input, target], move |grad| {
             // An all-ignored batch has a NaN mean but zero gradients.
             let scale = grad[0] / count.max(1) as f32;
             vec![
                 dx.iter().map(|x| scale * x).collect(),
                 dy.iter().map(|y| scale * y).collect(),
             ]
-        },
-    ))
+        })
+        .with_rule(crate::autograd::Rule::CrossEntropy),
+    )
 }

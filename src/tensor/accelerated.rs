@@ -151,7 +151,9 @@ impl Tensor {
         } else {
             rhs.logical_storage()
         };
-        let mut out = a.matmul(&b, spec);
+        let precision = crate::amp::current_precision();
+        let product = move |a: &Storage, b: &Storage, spec| a.matmul(b, spec, precision);
+        let mut out = product(&a, &b, spec);
         if let Some(bias) = bias {
             out = out.binary(&bias.logical_storage(), Op::Add);
         }
@@ -170,7 +172,8 @@ impl Tensor {
                 }
             };
             let da = if ga {
-                let v = g.matmul(
+                let v = product(
+                    g,
                     &b,
                     Gemm {
                         m,
@@ -189,7 +192,8 @@ impl Tensor {
             };
             let db = if gb {
                 let v = if transpose {
-                    g.matmul(
+                    product(
+                        g,
                         &a,
                         Gemm {
                             m: n,
@@ -203,7 +207,8 @@ impl Tensor {
                         },
                     )
                 } else {
-                    a.matmul(
+                    product(
+                        &a,
                         g,
                         Gemm {
                             m: k,
@@ -232,5 +237,6 @@ impl Tensor {
             grads
         });
         Self::from_storage(out, shape, node)
+            .with_rule(crate::autograd::Rule::Matmul(transpose, precision))
     }
 }

@@ -3,7 +3,7 @@ use crate::nn::{Module, Parameter};
 use crate::Tensor;
 use std::fmt;
 
-/// CPU data parallelism across worker threads. Create a separate model on each
+/// Data parallelism across worker threads. Create a separate model on each
 /// worker. Call [Self::sync_gradients] after backward and before each step.
 pub struct DistributedDataParallel {
     module: Box<dyn Module>,
@@ -21,7 +21,13 @@ impl DistributedDataParallel {
     }
 
     /// Synchronizes all parameters and buffers from rank zero at construction.
-    pub fn with_group(module: Box<dyn Module>, mut group: ProcessGroup) -> Result<Self, String> {
+    pub fn with_group(
+        mut module: Box<dyn Module>,
+        mut group: ProcessGroup,
+    ) -> Result<Self, String> {
+        if let Some(device) = group.device() {
+            module.to(device)?;
+        }
         let tensors = module
             .named_parameters()
             .into_iter()
@@ -40,11 +46,40 @@ impl DistributedDataParallel {
         })
     }
 
+    /// Refresh registered buffers such as BatchNorm running statistics from
+    /// rank zero. Call on every replica before a forward or evaluation pass.
+    pub fn broadcast_buffers(&mut self) -> Result<(), String> {
+        let Some(group) = &mut self.group else {
+            return Ok(());
+        };
+        let buffers = self
+            .module
+            .named_buffers()
+            .into_iter()
+            .map(|(name, t)| (name, t.clone()))
+            .collect::<Vec<_>>();
+        group.collect(Operation::Broadcast(0), &buffers)
+    }
+
     /// Average gradients from equally weighted workers. All workers must have
     /// gradients for the same parameters. Globally unused weights are skipped.
     pub fn sync_gradients(&mut self) -> Result<(), String> {
+        self.reduce_gradients(Operation::Mean, 1)
+    }
+
+    /// Average gradients of local mean losses over uneven, nonempty batches.
+    /// Pass the number of examples contributing to this worker's loss.
+    pub fn sync_gradients_weighted(&mut self, samples: usize) -> Result<(), String> {
+        self.reduce_gradients(Operation::WeightedMean, samples)
+    }
+
+    fn reduce_gradients(&mut self, op: Operation, samples: usize) -> Result<(), String> {
         let Some(group) = &mut self.group else {
-            return Ok(());
+            return if samples == 0 {
+                Err("each rank needs a nonempty batch".into())
+            } else {
+                Ok(())
+            };
         };
         let gradients = self
             .module
@@ -52,7 +87,7 @@ impl DistributedDataParallel {
             .into_iter()
             .filter_map(|(name, p)| p.data().grad().map(|grad| (name, grad)))
             .collect::<Vec<_>>();
-        group.collect(Operation::Mean, &gradients)
+        group.collect_weighted(op, &gradients, samples)
     }
 }
 

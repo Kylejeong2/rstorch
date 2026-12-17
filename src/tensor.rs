@@ -29,7 +29,7 @@ pub struct Tensor {
 pub struct TensorInner {
     pub shape: Vec<usize>,
     pub ndim: usize,
-    pub device: &'static str,
+    pub device: Device,
     pub numel: usize,
     // Map logical axes to physical axes. None is contiguous row-major storage.
     axes: Option<Box<[usize]>>,
@@ -53,7 +53,7 @@ impl Drop for TensorInner {
         let Some(node) = self.node.take() else { return };
         let mut pending = node.parents;
         while let Some(parent) = pending.pop() {
-            if let Some(mut inner) = parent.and_then(|t| Arc::into_inner(t.inner)) {
+            if let Some(mut inner) = Arc::into_inner(parent.tensor.inner) {
                 if let Some(node) = inner.node.take() {
                     pending.extend(node.parents);
                 }
@@ -123,7 +123,7 @@ impl Tensor {
         node: Option<Node>,
         axes: Option<Box<[usize]>>,
     ) -> Self {
-        let device = storage.read().unwrap().device().name();
+        let device = storage.read().unwrap().device();
         Self {
             requires_grad: node.is_some(),
             inner: Arc::new(TensorInner {
@@ -150,14 +150,34 @@ impl Tensor {
         Self::build(Arc::new(RwLock::new(data)), shape, node, None)
     }
 
+    pub(crate) fn with_rule(mut self, rule: autograd::Rule) -> Self {
+        if self.node.is_some() {
+            let inner = Arc::get_mut(&mut self.inner).expect("tag only a fresh result");
+            inner.node.as_mut().unwrap().rule = rule;
+        }
+        self
+    }
+
+    /// Use forward values while retaining a differentiable identity edge to
+    /// the original operand. The storage snapshot uses its physical layout.
+    pub(crate) fn saved_operand(&self, data: Storage) -> Self {
+        Self::build(
+            Arc::new(RwLock::new(data)),
+            self.shape(),
+            Node::native(&[self], |g| vec![g.clone()]),
+            self.axes.clone(),
+        )
+        .with_rule(autograd::Rule::Identity)
+    }
+
     pub fn device_type(&self) -> Device {
-        self.device.parse().expect("invalid internal device")
+        self.device
     }
 
     pub(crate) fn same_device(parents: &[&Self]) -> Device {
         let device = parents.first().map_or(Device::Cpu, |t| t.device_type());
         assert!(
-            parents.iter().all(|t| t.device == device.name()),
+            parents.iter().all(|t| t.device == device),
             "mixed tensor devices, move inputs to the same device first"
         );
         device
@@ -165,12 +185,12 @@ impl Tensor {
 
     /// A differentiable copy. Use detach() first for an independent leaf.
     pub fn to(&self, device: Device) -> Result<Self, String> {
-        if self.device == device.name() {
+        if self.device == device {
             return Ok(self.clone());
         }
         let values = self.logical_storage().on(device)?;
         let node = Node::native(&[self], |grad| vec![grad.clone()]);
-        Ok(Self::from_storage(values, self.shape(), node))
+        Ok(Self::from_storage(values, self.shape(), node).with_rule(autograd::Rule::Identity))
     }
 
     pub(crate) fn moved_leaf(&self, device: Device) -> Result<Self, String> {
@@ -215,6 +235,7 @@ impl Tensor {
     /// Define a differentiable operation. Return one gradient per parent, in
     /// order. A parent without gradients may use an empty vector. Capture saved
     /// inputs with `data()` so later parameter updates cannot change them.
+    #[track_caller]
     pub fn from_op(
         data: Vec<f32>,
         shape: &[usize],
@@ -350,6 +371,13 @@ impl Tensor {
     }
 
     pub fn set_data(&self, data: Vec<f32>) -> Result<(), String> {
+        self.prepare_update(data.into())?();
+        Ok(())
+    }
+
+    /// Prepare the allocation and logical-to-physical conversion for a group
+    /// of updates before installing any of them into shared leaf storage.
+    pub(crate) fn prepare_update(&self, data: Storage) -> Result<impl FnOnce() + '_, String> {
         if self.numel != data.len() {
             return Err(format!(
                 "Data length mismatch: expected {}, got {}",
@@ -360,13 +388,13 @@ impl Tensor {
         if !self.is_leaf() {
             return Err("only leaf tensors can be updated".into());
         }
-        let data = if self.axes.is_some() {
-            indexing::permute(&data, self.shape(), &self.inverse_axes())
+        let physical = if self.axes.is_some() {
+            let raw = indexing::permute(&data.host(), self.shape(), &self.inverse_axes());
+            Storage::upload(self.device_type(), raw)?
         } else {
-            data
+            data.on(self.device_type())?
         };
-        *self.storage.write().unwrap() = Storage::upload(self.device_type(), data)?;
-        Ok(())
+        Ok(move || *self.storage.write().unwrap() = physical)
     }
     /// Update a leaf in place, copying only if a snapshot is still live.
     /// The closure must not access the same storage through another handle.
