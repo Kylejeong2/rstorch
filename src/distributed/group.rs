@@ -1,6 +1,13 @@
 #[cfg(feature = "nccl")]
 use crate::device::nccl;
 use crate::{device::Storage, Device, Tensor};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+#[cfg(unix)]
+mod process;
+#[cfg(unix)]
+pub use process::LocalRendezvous;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Backend {
@@ -9,10 +16,16 @@ pub enum Backend {
     /// CUDA-only, using NCCL directly on the workers' device buffers.
     Nccl,
 }
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
 
-/// One rank in a single-process thread group. Each handle belongs to a single worker.
+type SharedRound = Arc<(Mutex<Round>, Condvar)>;
+
+enum Members {
+    Threads(SharedRound),
+    #[cfg(unix)]
+    Processes(process::Connection),
+}
+
+/// One rank in a group of worker threads or local processes.
 /// Workers must call collectives in the same order with matching tensor shapes.
 /// A timeout or disagreement permanently invalidates the group.
 pub struct ProcessGroup {
@@ -22,10 +35,10 @@ pub struct ProcessGroup {
     transport: Option<nccl::Transport>,
     world_size: usize,
     timeout: Duration,
-    shared: Arc<(Mutex<Round>, Condvar)>,
+    members: Members,
 }
 
-#[derive(PartialEq, Clone, Copy)]
+#[derive(PartialEq, Clone, Copy, serde::Serialize)]
 pub(crate) enum Operation {
     Broadcast(usize),
     Sum,
@@ -35,7 +48,7 @@ pub(crate) enum Operation {
 
 type Buffers = Vec<Storage>;
 
-#[derive(PartialEq)]
+#[derive(PartialEq, serde::Serialize)]
 struct Signature {
     op: Operation,
     layout: Vec<(String, Vec<usize>)>,
@@ -52,7 +65,11 @@ struct Round {
 }
 
 impl Round {
-    fn finish(&mut self, op: Operation, group: &ProcessGroup) -> Result<(), String> {
+    fn finish(
+        &mut self,
+        op: Operation,
+        #[cfg(feature = "nccl")] transport: Option<&nccl::Transport>,
+    ) -> Result<(), String> {
         if op == Operation::WeightedMean {
             // Exchange counts in the rendezvous itself. Gradient values stay
             // on their original GPUs when using NCCL.
@@ -73,7 +90,7 @@ impl Round {
             }
         }
         #[cfg(feature = "nccl")]
-        let output = if let Some(transport) = &group.transport {
+        let output = if let Some(transport) = transport {
             let collective = match op {
                 Operation::Broadcast(src) => nccl::Collective::Broadcast(src),
                 Operation::Sum | Operation::WeightedMean => nccl::Collective::Sum,
@@ -91,7 +108,7 @@ impl Round {
         // fails. All output buffers are ready before the first write.
         let mut updates = Vec::new();
         for (rank, (targets, row)) in self.targets.iter().zip(output).enumerate() {
-            if group.world_size > 1 && op != Operation::Broadcast(rank) {
+            if self.inputs.len() > 1 && op != Operation::Broadcast(rank) {
                 for (tensor, values) in targets.iter().zip(row) {
                     updates.push(tensor.prepare_update(values)?);
                 }
@@ -159,7 +176,7 @@ impl ProcessGroup {
                 transport: None,
                 world_size,
                 timeout,
-                shared: shared.clone(),
+                members: Members::Threads(shared.clone()),
             })
             .collect())
     }
@@ -226,6 +243,11 @@ impl ProcessGroup {
         self.world_size
     }
 
+    /// Wait until every rank reaches this point.
+    pub fn barrier(&mut self) -> Result<(), String> {
+        self.collect(Operation::Sum, &[])
+    }
+
     pub fn broadcast(&mut self, tensor: &Tensor, src: usize) -> Result<(), String> {
         self.collect(
             Operation::Broadcast(src),
@@ -264,21 +286,7 @@ impl ProcessGroup {
                 .map(|(name, t)| (name.clone(), t.shape().to_vec()))
                 .collect(),
         };
-        let input = tensors
-            .iter()
-            .map(|(_, t)| {
-                if self.uses_nccl() {
-                    t.raw_storage()
-                } else {
-                    Storage::Cpu(t.data())
-                }
-            })
-            .collect();
-        let (lock, ready) = &*self.shared;
-        let mut round = lock.lock().map_err(|_| "collective failed")?;
-        if let Some(error) = &round.failed {
-            return Err(error.clone());
-        }
+        let uses_nccl = self.uses_nccl();
         let invalid = if matches!(op, Operation::Broadcast(src) if src >= self.world_size) {
             Some("invalid broadcast source")
         } else if samples == 0 {
@@ -290,13 +298,47 @@ impl ProcessGroup {
             .is_some_and(|d| tensors.iter().any(|(_, t)| t.device_type() != d))
         {
             Some("tensor is on the wrong device for this rank")
-        } else if self.uses_nccl() && tensors.iter().any(|(_, t)| !t.is_contiguous()) {
+        } else if uses_nccl && tensors.iter().any(|(_, t)| !t.is_contiguous()) {
             Some("NCCL requires contiguous tensors")
-        } else if round.signature.as_ref().is_some_and(|s| s != &signature) {
-            Some("collective operation or tensor layout mismatch")
         } else {
             None
         };
+        let shared = match &mut self.members {
+            Members::Threads(shared) => shared,
+            #[cfg(unix)]
+            Members::Processes(connection) => {
+                return connection.collect(
+                    invalid,
+                    &signature,
+                    tensors,
+                    samples,
+                    #[cfg(feature = "nccl")]
+                    self.transport.as_ref(),
+                );
+            }
+        };
+        let input = tensors
+            .iter()
+            .map(|(_, t)| {
+                if uses_nccl {
+                    t.raw_storage()
+                } else {
+                    Storage::Cpu(t.data())
+                }
+            })
+            .collect();
+        let (lock, ready) = &**shared;
+        let mut round = lock.lock().map_err(|_| "collective failed")?;
+        if let Some(error) = &round.failed {
+            return Err(error.clone());
+        }
+        let invalid = invalid.or_else(|| {
+            round
+                .signature
+                .as_ref()
+                .is_some_and(|s| s != &signature)
+                .then_some("collective operation or tensor layout mismatch")
+        });
         if let Some(error) = invalid {
             round.failed = Some(error.into());
             ready.notify_all();
@@ -309,7 +351,11 @@ impl ProcessGroup {
         round.samples[self.rank] = samples;
         round.arrived += 1;
         if round.arrived == self.world_size {
-            if let Err(error) = round.finish(op, self) {
+            if let Err(error) = round.finish(
+                op,
+                #[cfg(feature = "nccl")]
+                self.transport.as_ref(),
+            ) {
                 round.failed = Some(error.clone());
                 ready.notify_all();
                 return Err(error);
@@ -348,7 +394,11 @@ pub fn run_on_devices<R: Send>(
             .into_iter()
             .map(|group| {
                 let worker = &worker;
-                let shared = group.shared.clone();
+                let shared = match &group.members {
+                    Members::Threads(shared) => shared.clone(),
+                    #[cfg(unix)]
+                    Members::Processes(_) => unreachable!("for_devices creates threads"),
+                };
                 let rank = group.rank;
                 scope.spawn(move || {
                     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {

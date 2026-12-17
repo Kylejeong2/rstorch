@@ -1,17 +1,19 @@
-//! Data parallel training within one process. Each worker owns a [ProcessGroup] handle
+//! Data parallel training on one machine. Each worker owns a [ProcessGroup] handle
 //! and separate model tensors. Choose host staging or direct CUDA collectives via NCCL.
 mod group;
+#[cfg(unix)]
+pub use group::LocalRendezvous;
 pub(crate) use group::Operation;
 pub use group::{run_on_devices, Backend, ProcessGroup};
 
 use crate::Tensor;
 use std::env;
 
-/// Legacy entry point. Multiple processes require an external transport.
+/// Legacy single-process entry point. Use a ProcessGroup for distributed work.
 pub fn init_process_group_rs(rank: usize, world_size: usize) -> Result<(), String> {
     if (rank, world_size) != (0, 1) {
         return Err(
-            "multi-process groups are unsupported. Use ProcessGroup::local for CPU threads".into(),
+            "legacy API supports one rank. Use an explicit ProcessGroup for multiple ranks".into(),
         );
     }
     Ok(())

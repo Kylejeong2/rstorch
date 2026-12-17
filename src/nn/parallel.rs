@@ -3,7 +3,7 @@ use crate::nn::{Module, Parameter};
 use crate::Tensor;
 use std::fmt;
 
-/// Data parallelism across worker threads. Create a separate model on each
+/// Data parallelism across threads or local processes. Create a separate model on each
 /// worker. Call [Self::sync_gradients] after backward and before each step.
 pub struct DistributedDataParallel {
     module: Box<dyn Module>,
