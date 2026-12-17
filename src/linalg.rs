@@ -349,15 +349,24 @@ fn cofactor_minors(a: &Tensor, n: usize) -> Result<Tensor, String> {
 }
 
 /// Lower Cholesky factor of a symmetric positive definite matrix.
+/// Use the lower triangle, allowing roundoff in symmetric FP32 products.
 /// Backward returns the symmetric gradient on the space of symmetric matrices.
 pub fn cholesky(a: &Tensor) -> Result<Tensor, String> {
     let n = size(a)?;
     let mut l = finite(a)?;
+    // A Gram product may round the two triangles independently. Bound the
+    // error by the row norms before the factorization overwrites the diagonal.
     for i in 0..n {
-        for j in 0..=i {
-            if l[i * n + j] != l[j * n + i] {
+        for j in 0..i {
+            let scale = (l[i * n + i].abs() * l[j * n + j].abs()).sqrt();
+            let tolerance = 2. * n as f64 * f64::from(f32::EPSILON) * scale;
+            if (l[i * n + j] - l[j * n + i]).abs() > tolerance {
                 return Err("Cholesky requires a symmetric matrix".into());
             }
+        }
+    }
+    for i in 0..n {
+        for j in 0..=i {
             let dot = (0..j).map(|k| l[i * n + k] * l[j * n + k]).sum::<f64>();
             let residual = l[i * n + j] - dot;
             if i == j {

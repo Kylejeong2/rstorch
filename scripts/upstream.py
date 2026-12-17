@@ -262,7 +262,9 @@ def run(suite, method):
     failures = result.errors + result.failures + result.expectedFailures
     if failures:
         return {"status": "fail", "detail": failures[0][1]}
-    if result.unexpectedSuccesses or result.testsRun != 1:
+    # Some unittest versions record a decorator skip before startTest().
+    # Never count an unexecuted method as a pass.
+    if result.unexpectedSuccesses or (result.testsRun != 1 and not result.skipped):
         return {"status": "fail", "detail": "unexpected unittest result"}
     if result.skipped:
         reason = result.skipped[0][1]

@@ -113,3 +113,18 @@ fn batched_linear_algebra_empty_and_invalid_inputs() {
     let bad = Tensor::stack(&[&Tensor::eye(2), &Tensor::ones(&[2, 2])], 0);
     assert!(batched_inv(&bad).unwrap_err().contains("matrix 1 in batch"));
 }
+
+#[test]
+fn cholesky_allows_fp32_gram_roundoff_at_different_scales() {
+    for scale in [1e-9, 1., 1e9] {
+        let nearly =
+            Tensor::of_slice(&[4., 2. + 2. * f32::EPSILON, 2., 5.]).reshape(&[2, 2]) * scale;
+        let lower = batched_cholesky(&nearly).unwrap();
+        let expected = Tensor::of_slice(&[2., 0., 1., 2.]).reshape(&[2, 2]) * scale.sqrt();
+        for (x, y) in lower.to_vec().into_iter().zip(expected.to_vec()) {
+            assert!((x - y).abs() <= 1e-6 * y.abs());
+        }
+        let asymmetric = Tensor::of_slice(&[4., 2.01, 2., 5.]).reshape(&[2, 2]) * scale;
+        assert!(batched_cholesky(&asymmetric).is_err());
+    }
+}

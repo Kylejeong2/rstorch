@@ -18,6 +18,7 @@ const KERNELS: &str = include_str!("cuda_kernels.cu");
 struct Runtime {
     stream: Arc<CudaStream>,
     blas: CudaBlas,
+    small_bmm: CudaFunction,
     map: CudaFunction,
     sum_strided: CudaFunction,
     sum_blocks: CudaFunction,
@@ -77,6 +78,7 @@ impl Runtime {
         let ptx = nvrtc::compile_ptx_with_opts(KERNELS, options).map_err(error)?;
         let module = ctx.load_module(ptx).map_err(error)?;
         Ok(Self {
+            small_bmm: module.load_function("small_bmm").map_err(error)?,
             map: module.load_function("map_values").map_err(error)?,
             sum_strided: module.load_function("sum_strided").map_err(error)?,
             sum_blocks: module.load_function("sum_blocks").map_err(error)?,
@@ -247,6 +249,31 @@ impl Buffer {
         let gpu = Runtime::get(self.ordinal())?;
         if len == 0 || spec.k == 0 {
             let data = gpu.stream.alloc_zeros(len.max(1)).map_err(error)?;
+            return Ok(Self { data, len });
+        }
+
+        // Small batches use one lane per output and a fixed FP32 reduction
+        // order. Avoid the overhead and reassociation of a tiled BLAS kernel.
+        if spec.batch > 1 && spec.m.max(spec.n).max(spec.k) <= 8 {
+            let (m, k, n) = (spec.m as u32, spec.k as u32, spec.n as u32);
+            let flags = u32::from(spec.trans_a)
+                | (u32::from(spec.trans_b) << 1)
+                | (u32::from(spec.broadcast_a) << 2)
+                | (u32::from(spec.broadcast_b) << 3);
+            let count = len as u64;
+            // SAFETY: layout checked all input spans. The grid-stride loop
+            // assigns exactly one writer to each of the count output floats.
+            let mut data = unsafe { gpu.stream.alloc(len) }.map_err(error)?;
+            let mut args = gpu.stream.launch_builder(&gpu.small_bmm);
+            args.arg(&self.data)
+                .arg(&rhs.data)
+                .arg(&mut data)
+                .arg(&count)
+                .arg(&m)
+                .arg(&k)
+                .arg(&n)
+                .arg(&flags);
+            unsafe { args.launch(launch(len.div_ceil(THREADS))) }.map_err(error)?;
             return Ok(Self { data, len });
         }
 
@@ -658,6 +685,7 @@ mod tests {
                 .expect("CUDA kernel compilation failed")
                 .to_src();
             for name in [
+                "small_bmm",
                 "map_values",
                 "sum_strided",
                 "sum_blocks",

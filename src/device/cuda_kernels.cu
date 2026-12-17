@@ -183,3 +183,24 @@ extern "C" __global__ void quantize_values(
         out[i] = value;
     }
 }
+
+// Tiny batched products. Round the multiply and add separately and preserve
+// contraction order across devices, including broadcast and transposed inputs.
+extern "C" __global__ void small_bmm(
+    const float *x, const float *y, float *out, index_t count,
+    unsigned m, unsigned k, unsigned n, unsigned flags) {
+    const index_t start = index_t(blockIdx.x) * blockDim.x + threadIdx.x;
+    for (index_t i = start; i < count; i += index_t(gridDim.x) * blockDim.x) {
+        const index_t batch = i / (m * n);
+        const unsigned row = (i / n) % m, col = i % n;
+        const float *a = x + ((flags & 4) ? 0 : batch * m * k);
+        const float *b = y + ((flags & 8) ? 0 : batch * k * n);
+        float acc = 0.f;
+        for (unsigned j = 0; j < k; ++j) {
+            const float u = a[(flags & 1) ? j*m + row : row*k + j];
+            const float v = b[(flags & 2) ? col*k + j : j*n + col];
+            acc = __fadd_rn(acc, __fmul_rn(u, v));
+        }
+        out[i] = acc;
+    }
+}

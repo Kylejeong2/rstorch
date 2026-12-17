@@ -105,11 +105,10 @@ impl Request {
             "linalg.inv" => linalg::batched_inv(x)?,
             "linalg.solve" => linalg::batched_solve(x, &xs[1])?,
             "linalg.cholesky" => {
-                let l = linalg::batched_cholesky(x)?;
                 if self.upper {
-                    l.transpose_dims(-2, -1)
+                    linalg::batched_cholesky(&x.transpose_dims(-2, -1))?.transpose_dims(-2, -1)
                 } else {
-                    l
+                    linalg::batched_cholesky(x)?
                 }
             }
             "reshape" => x.view(&self.shape),
