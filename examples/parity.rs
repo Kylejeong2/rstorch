@@ -1,6 +1,10 @@
 //! Rust half of the optional PyTorch comparison in scripts/parity.py.
 mod common;
 use rstorch::prelude::*;
+use rstorch::{
+    amp::{autocast, Precision},
+    autograd::hessian_vector_product,
+};
 use serde_json::json;
 use std::collections::BTreeMap;
 
@@ -28,6 +32,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .to(device)?;
         let logits = model.apply(&x)?;
         let loss = nn::functional::cross_entropy_loss(&logits, &labels);
+        let direction = Tensor::arange(x.numel).reshape(x.shape()) / 96.;
+        let hvp = hessian_vector_product(&loss, &[&x], &[&direction])?
+            .remove(0)
+            .ok_or("missing input Hessian")?;
         loss.backward();
         let grads: BTreeMap<_, _> = model
             .named_parameters()
@@ -36,10 +44,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .collect();
         println!(
             "{}",
-            json!({"logits":logits.to_vec(),"loss":loss.item(),"grad":grads,"input_grad":x.grad().unwrap().to_vec()})
+            json!({"input_hvp":hvp.to_vec(),"logits":logits.to_vec(),"loss":loss.item(),"grad":grads,"input_grad":x.grad().unwrap().to_vec()})
         );
         opt.step();
     }
     model.save(&output)?;
+    if args.next().as_deref() == Some("--mixed") {
+        for precision in [Precision::F16, Precision::BF16] {
+            device.check_precision(precision)?;
+            let matrix = |m, n| {
+                let values = (0..m * n).map(|i| ((i % 37) as f32 - 18.) / 37.).collect();
+                Tensor::from_vec(values, &[m, n])?.to(device)
+            };
+            let x = matrix(19, 33)?.with_grad();
+            let w = matrix(17, 33)?.with_grad();
+            let g = matrix(19, 17)?;
+            let y = autocast(precision, || x.matmul_t(&w));
+            y.backward_with_grad(&g);
+            println!(
+                "{}",
+                json!({
+                    "product": y.to_vec(), "dx": x.grad().unwrap().to_vec(), "dw": w.grad().unwrap().to_vec()
+                })
+            );
+        }
+    }
     Ok(())
 }

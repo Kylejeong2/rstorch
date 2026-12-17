@@ -15,6 +15,7 @@ from torch import nn
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--device", choices=("cpu", "metal", "cuda"), default="cpu")
+    parser.add_argument("--mixed", action="store_true", help="also check FP16 and BF16 products and gradients")
     args = parser.parse_args()
     features = [] if args.device == "cpu" else ["--features", args.device]
     torch.manual_seed(42)
@@ -36,10 +37,10 @@ def main():
         save_file(model.state_dict(), before)
         rows = subprocess.check_output(
             ["cargo", "run", "--release", "--locked", *features, "--example", "parity",
-             "--", before, after], text=True, env={**os.environ, "RSTORCH_DEVICE": args.device}
+             "--", before, after, *(["--mixed"] if args.mixed else [])], text=True, env={**os.environ, "RSTORCH_DEVICE": args.device}
         ).splitlines()
-        assert len(rows) == 5
-        for step, row in enumerate(rows):
+        assert len(rows) == (7 if args.mixed else 5)
+        for step, row in enumerate(rows[:5]):
             rust = json.loads(row)
             optimizer.zero_grad()
             x = ((torch.arange(96, dtype=torch.float32) + step) / 13).sin()
@@ -47,6 +48,10 @@ def main():
             y = (torch.arange(12) + step) % 4
             logits = model(x)
             loss = nn.functional.cross_entropy(logits, y)
+            dx, = torch.autograd.grad(loss, x, create_graph=True)
+            direction = torch.arange(x.numel()).view_as(x) / 96
+            hvp, = torch.autograd.grad(dx, x, direction, retain_graph=True)
+            check("input Hessian product", rust["input_hvp"], hvp)
             loss.backward()
             check("logits", rust["logits"], logits)
             check("loss", rust["loss"], loss)
@@ -60,6 +65,23 @@ def main():
         for name, param in model.state_dict().items():
             check("updated weights", updated[name], param)
         model.load_state_dict(updated, strict=True)
+
+    if args.mixed:
+        # Mirror rstorch's FP32 output and accumulation policy in PyTorch.
+        # The saved input and upstream operands are rounded before each product.
+        for row, dtype in zip(rows[5:], (torch.float16, torch.bfloat16)):
+            rust = json.loads(row)
+
+            def operand(m, n):
+                x = ((torch.arange(m * n) % 37).float() - 18) / 37
+                return x.reshape(m, n).to(dtype).float()
+
+            x = operand(19, 33).requires_grad_()
+            w = operand(17, 33).requires_grad_()
+            y = x @ w.T
+            y.backward(operand(19, 17))
+            for name, tensor in [("product", y), ("dx", x.grad), ("dw", w.grad)]:
+                check(f"{dtype} {name}", rust[name], tensor)
 
     print(f"Passed 5 rstorch {args.device} AdamW steps against PyTorch {torch.__version__} on CPU")
     for name, value in errors.items():
