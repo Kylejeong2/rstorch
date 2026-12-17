@@ -182,19 +182,28 @@ impl Tensor {
     }
 
     pub fn var_dim(&self, dim: i32, correction: usize, keepdim: bool) -> Self {
-        let n = self
-            .reduction(dim, keepdim)
-            .1
-            .width
-            .saturating_sub(correction);
-        self.sub(&self.mean_dim(dim, true))
-            .square()
-            .sum_dim(dim, keepdim)
-            / n as f32
+        self.var_with_correction(dim, correction as f32, keepdim)
     }
+
+    /// Variance with a real-valued degrees-of-freedom correction.
+    pub fn var_with_correction(&self, dim: i32, correction: f32, keepdim: bool) -> Self {
+        let width = self.reduction(dim, keepdim).1.width;
+        let divisor = (width as f32 - correction).max(0.);
+        crate::amp::full_precision(|| {
+            self.sub(&self.mean_dim(dim, true))
+                .square()
+                .sum_dim(dim, keepdim)
+                / divisor
+        })
+    }
+
     pub fn std_dim(&self, dim: i32, correction: usize, keepdim: bool) -> Self {
+        self.std_with_correction(dim, correction as f32, keepdim)
+    }
+
+    pub fn std_with_correction(&self, dim: i32, correction: f32, keepdim: bool) -> Self {
         // Standard deviation has zero subgradient on constant lanes.
-        self.var_dim(dim, correction, keepdim)
+        self.var_with_correction(dim, correction, keepdim)
             .unary(f32::sqrt, |x| if x == 0. { 0. } else { 0.5 / x.sqrt() })
             .with_rule(Rule::StdSqrt)
     }
@@ -310,11 +319,6 @@ impl Tensor {
         let (shape, lanes) = self.reduction(dim, keepdim);
         let x = self.data();
         let mut out = vec![f32::NEG_INFINITY; numel(&shape)];
-        let mut weights = if self.requires_grad() && crate::is_grad_enabled() {
-            vec![0.; x.len()]
-        } else {
-            vec![]
-        };
         lanes.each(|i, offset| {
             let indices = (0..lanes.width).map(|j| offset + j * lanes.inner);
             let max = indices
@@ -322,30 +326,30 @@ impl Tensor {
                 .map(|j| x[j])
                 .fold(f32::NEG_INFINITY, f32::max);
             let shift = if max.is_finite() { max } else { 0. };
-            let mut total = 0f64;
-            for j in indices.clone() {
-                let e = (x[j] - shift).exp();
-                total += e as f64;
-                if !weights.is_empty() {
-                    weights[j] = e;
-                }
-            }
+            let total = indices.map(|j| (x[j] - shift).exp() as f64).sum::<f64>();
             out[i] = shift + total.ln() as f32;
-            if !weights.is_empty() {
-                for j in indices {
-                    weights[j] /= total as f32;
-                }
-            }
         });
-        Self::from_op(out, &shape, &[self], move |g| {
-            let mut dx = weights.clone();
+        // PyTorch differentiates the rounded forward result. Recomputing a
+        // softmax gives different gradients when the logits have large offsets.
+        let out = Arc::new(out);
+        let saved = out.clone();
+        let node = Node::record(&[self], move |g| {
+            let mut dx = vec![0.; x.len()];
             lanes.each(|i, offset| {
                 for j in 0..lanes.width {
-                    dx[offset + j * lanes.inner] *= g[i];
+                    let index = offset + j * lanes.inner;
+                    dx[index] = (x[index] - saved[i]).exp() * g[i];
                 }
             });
             vec![dx]
-        })
+        });
+        Self::from_storage(
+            crate::device::Storage::Cpu(out)
+                .on(self.device_type())
+                .unwrap(),
+            &shape,
+            node,
+        )
         .with_rule(Rule::Logsumexp(dim))
     }
 

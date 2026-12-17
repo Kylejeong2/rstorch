@@ -109,7 +109,7 @@ fn broadcast_difference(input: &Tensor, target: &Tensor) -> Result<Tensor, Strin
             target.shape()
         ));
     }
-    Ok(input.sub(target))
+    Ok(crate::amp::full_precision(|| input.sub(target)))
 }
 
 pub(super) fn try_mse_loss(input: &Tensor, target: &Tensor) -> Result<Tensor, String> {
@@ -236,9 +236,9 @@ pub(super) fn try_cross_entropy_loss(input: &Tensor, target: &Tensor) -> Result<
             )
         };
         if count > 0 {
-            return Ok(
-                ((input.log_softmax(-1) * distribution).sum_all() / -(count as f32)).reshape(&[1]),
-            );
+            return Ok(crate::amp::full_precision(|| {
+                ((input.log_softmax(-1) * distribution).sum_all() / -(count as f32)).reshape(&[1])
+            }));
         }
     }
     let (logits, labels) = (input.data(), target.data());

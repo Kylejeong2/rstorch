@@ -237,7 +237,11 @@ impl Tensor {
         self.select_blocks(&shape, offsets, length * inner)
     }
     pub fn index_select(&self, dim: i32, indices: &[usize]) -> Self {
-        let d = axis(dim, self.ndim);
+        let d = axis(dim, self.ndim.max(1));
+        if self.ndim == 0 {
+            assert_eq!(indices, &[0], "a scalar accepts exactly one index, zero");
+            return self.select_blocks(&[], vec![0], 1);
+        }
         let inner = numel(&self.shape[d + 1..]);
         let outer = numel(&self.shape[..d]);
         let mut shape = self.shape.clone();
@@ -254,9 +258,20 @@ impl Tensor {
     }
     /// Gather along one dimension. Indices are laid out in row-major output order.
     pub fn gather(&self, dim: i32, indices: &[usize], shape: &[usize]) -> Self {
-        let d = axis(dim, self.ndim);
-        assert_eq!(shape.len(), self.ndim);
+        let d = axis(dim, self.ndim.max(1));
         assert_eq!(indices.len(), numel(shape));
+        // An empty index produces its own shape without reading the input.
+        if indices.is_empty() {
+            return self.select_blocks(shape, vec![], 0);
+        }
+        assert_eq!(shape.len().max(1), self.ndim.max(1));
+        if self.ndim == 0 || shape.is_empty() {
+            assert!(
+                indices.iter().all(|&i| i < self.numel),
+                "index out of bounds"
+            );
+            return self.select_blocks(shape, indices.to_vec(), 1);
+        }
         assert!(shape
             .iter()
             .enumerate()
@@ -312,22 +327,33 @@ impl Tensor {
         .with_rule(Rule::Select(saved, block))
     }
     pub fn cat(inputs: &[&Self], dim: i32) -> Self {
-        let first = inputs.first().expect("cat requires at least one tensor");
+        // A one-dimensional empty tensor is allowed alongside tensors of
+        // any rank. It contributes no values, but keeps its gradient edge.
+        let first = inputs
+            .iter()
+            .find(|x| x.shape() != [0])
+            .or_else(|| inputs.first())
+            .expect("cat requires at least one tensor");
         let d = axis(dim, first.ndim);
         let mut shape = first.shape.clone();
         shape[d] = 0;
         let outer = numel(&shape[..d]);
         let inner = numel(&shape[d + 1..]);
+        let mut blocks = Vec::with_capacity(inputs.len());
         for x in inputs {
+            if x.shape() == [0] {
+                blocks.push(0);
+                continue;
+            }
             assert_eq!(x.ndim, shape.len());
             assert_eq!(x.shape[..d], shape[..d]);
             assert_eq!(x.shape[d + 1..], shape[d + 1..]);
             shape[d] = shape[d]
                 .checked_add(x.shape[d])
                 .expect("cat dimension overflow");
+            blocks.push(x.shape[d] * inner);
         }
         let mut data = Vec::with_capacity(numel(&shape));
-        let blocks: Vec<_> = inputs.iter().map(|x| x.shape[d] * inner).collect();
         let xs: Vec<_> = inputs.iter().map(|x| x.data()).collect();
         for row in 0..outer {
             for (x, &size) in xs.iter().zip(&blocks) {

@@ -131,6 +131,9 @@ impl Tensor {
     }
 
     pub fn add(&self, rhs: &Self) -> Self {
+        if let Some(output) = self.autocast_binary(rhs, Self::add) {
+            return output;
+        }
         if self.device != "cpu" {
             if let Some(result) = self.gpu_binary(rhs, Op::Add) {
                 return result.with_rule(Rule::Add);
@@ -140,6 +143,9 @@ impl Tensor {
             .with_rule(Rule::Add)
     }
     pub fn sub(&self, rhs: &Self) -> Self {
+        if let Some(output) = self.autocast_binary(rhs, Self::sub) {
+            return output;
+        }
         if self.device != "cpu" {
             if let Some(result) = self.gpu_binary(rhs, Op::Sub) {
                 return result.with_rule(Rule::Sub);
@@ -149,6 +155,9 @@ impl Tensor {
             .with_rule(Rule::Sub)
     }
     pub fn mul(&self, rhs: &Self) -> Self {
+        if let Some(output) = self.autocast_binary(rhs, Self::mul) {
+            return output;
+        }
         if self.device != "cpu" {
             if let Some(result) = self.gpu_binary(rhs, Op::Mul) {
                 return result.with_rule(Rule::Mul);
@@ -225,7 +234,7 @@ impl Tensor {
     }
     pub fn pow(&self, p: f32) -> Self {
         if self.device != "cpu" && p == 2. {
-            return self.mul(self);
+            return crate::amp::full_precision(|| self.mul(self));
         }
         match p {
             0. => self.unary(|_| 1., |_| 0.),
@@ -287,6 +296,9 @@ impl Tensor {
         self.unary(f32::cos, |x| -x.sin()).with_rule(Rule::Cos)
     }
     pub fn tanh(&self) -> Self {
+        if let Some(output) = self.autocast_unary(Self::tanh) {
+            return output;
+        }
         if self.device != "cpu" {
             return self.gpu_unary(Op::Tanh, 0.).with_rule(Rule::Tanh);
         }
@@ -294,6 +306,9 @@ impl Tensor {
             .with_rule(Rule::Tanh)
     }
     pub fn relu(&self) -> Self {
+        if let Some(output) = self.autocast_unary(Self::relu) {
+            return output;
+        }
         if self.device != "cpu" {
             return self.gpu_unary(Op::Relu, 0.).with_rule(Rule::Relu);
         }
@@ -304,6 +319,9 @@ impl Tensor {
         .with_rule(Rule::Relu)
     }
     pub fn leaky_relu(&self, slope: f32) -> Self {
+        if let Some(output) = self.autocast_unary(|v| v.leaky_relu(slope)) {
+            return output;
+        }
         self.unary(
             |x| if x > 0. { x } else { x * slope },
             move |x| if x > 0. { 1. } else { slope },
@@ -318,6 +336,9 @@ impl Tensor {
         .with_rule(Rule::Clamp(min, max))
     }
     pub fn sigmoid(&self) -> Self {
+        if let Some(output) = self.autocast_unary(Self::sigmoid) {
+            return output;
+        }
         if self.device != "cpu" {
             return self.gpu_unary(Op::Sigmoid, 0.).with_rule(Rule::Sigmoid);
         }
@@ -328,6 +349,12 @@ impl Tensor {
         .with_rule(Rule::Sigmoid)
     }
     pub fn silu(&self) -> Self {
+        if let Some(output) = self.autocast_unary(Self::silu) {
+            return output;
+        }
+        if self.device != "cpu" {
+            return self.gpu_unary(Op::Silu, 0.).with_rule(Rule::Silu);
+        }
         self.unary(
             |x| x * sigmoid(x),
             |x| {
@@ -338,8 +365,24 @@ impl Tensor {
         .with_rule(Rule::Silu)
     }
     pub fn softplus(&self) -> Self {
-        self.unary(|x| x.max(0.) + (-x.abs()).exp().ln_1p(), sigmoid)
-            .with_rule(Rule::Softplus)
+        self.softplus_with(1., 20.)
+    }
+
+    /// Softplus with configurable slope and a linear region above threshold.
+    pub fn softplus_with(&self, beta: f32, threshold: f32) -> Self {
+        let linear = move |x: f32| beta * x > threshold;
+        self.unary(
+            move |x| {
+                let z = beta * x;
+                if linear(x) {
+                    x
+                } else {
+                    (z.max(0.) + (-z.abs()).exp().ln_1p()) / beta
+                }
+            },
+            move |x| if linear(x) { 1. } else { sigmoid(beta * x) },
+        )
+        .with_rule(Rule::Softplus(beta, threshold))
     }
     /// Gaussian error function, with a differentiable analytic derivative.
     pub fn erf(&self) -> Self {
@@ -348,8 +391,23 @@ impl Tensor {
         })
         .with_rule(Rule::Erf)
     }
+    /// Tanh approximation matching GELU with approximate="tanh".
+    pub fn gelu_tanh(&self) -> Self {
+        if let Some(output) = self.autocast_unary(Self::gelu_tanh) {
+            return output;
+        }
+        let argument = (self + self.pow(3.) * 0.044715) * (2. / PI).sqrt();
+        self * 0.5 * (argument.tanh() + 1.)
+    }
+
     /// Exact Gaussian error linear unit (erf form).
     pub fn gelu(&self) -> Self {
+        if let Some(output) = self.autocast_unary(Self::gelu) {
+            return output;
+        }
+        if self.device != "cpu" {
+            return self.gpu_unary(Op::Gelu, 0.).with_rule(Rule::Gelu);
+        }
         fn cdf(x: f32) -> f32 {
             0.5 * (1. + libm::erff(x * FRAC_1_SQRT_2))
         }

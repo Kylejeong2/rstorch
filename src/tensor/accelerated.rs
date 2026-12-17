@@ -16,6 +16,8 @@ impl Tensor {
                 Mul | Div => g.scalar(op, scalar),
                 ReverseDiv => y.binary(&x, Div).binary(g, Mul).scalar(Mul, -1.),
                 Relu => x.binary(g, ReluGrad),
+                Silu => x.binary(g, SiluGrad),
+                Gelu => x.binary(g, GeluGrad),
                 Tanh => g
                     .binary(&y.binary(y, Mul), Mul)
                     .scalar(Mul, -1.)

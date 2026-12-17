@@ -235,7 +235,17 @@ impl Tensor {
     /// Affine projection of the final dimension. GEMM accumulates directly into
     /// the bias-filled destination, including for batched inputs.
     pub fn linear(&self, weight: &Self, bias: Option<&Self>) -> Self {
-        assert_eq!(weight.ndim, 2, "expected weight [out, in]");
+        if weight.ndim == 1 {
+            let output = self.matmul(weight);
+            return match bias {
+                Some(b) => {
+                    assert_eq!(b.ndim, 0, "expected scalar bias for a vector weight");
+                    crate::amp::full_precision(|| output.add(b))
+                }
+                None => output,
+            };
+        }
+        assert_eq!(weight.ndim, 2, "expected weight [out, in] or [in]");
         if let Some(b) = bias {
             assert_eq!(b.shape(), &[weight.shape[0]], "wrong bias shape");
         }

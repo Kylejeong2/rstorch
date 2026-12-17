@@ -1,9 +1,10 @@
-//! Mixed-precision matrix products and dynamic loss scaling.
+//! Mixed-precision operators and dynamic loss scaling.
 //!
-//! `autocast` selects the input precision of dense products, including linear
-//! layers and their backward products. Accumulators, outputs, model weights,
-//! reductions and optimizer state stay in FP32. CPU uses FP32 arithmetic on
-//! rounded operands to provide a portable reference.
+//! Dense products round inputs and accumulate into FP32. Selected activations,
+//! tensor add/subtract/multiply and pooling round both inputs and outputs.
+//! Embeddings round the selected rows. Reductions, losses, normalization,
+//! optimizer state and master weights stay in FP32. CPU uses FP32 arithmetic
+//! on rounded operands. Casts have identity derivatives.
 //!
 //! ```
 //! use rstorch::{amp::{autocast, GradScaler, Precision}, optim::SGD, Tensor};
@@ -36,7 +37,7 @@ thread_local! {
     static PRECISION: Cell<Precision> = const { Cell::new(Precision::F32) };
 }
 
-/// Select the precision of products on the calling thread, including nested
+/// Select the precision of eligible operators on the calling thread, including nested
 /// scopes. The previous setting is restored even if the closure panics.
 pub fn autocast<T>(precision: Precision, f: impl FnOnce() -> T) -> T {
     struct Restore(Precision);
@@ -79,7 +80,26 @@ impl Precision {
     }
 }
 
+/// Keep numerically sensitive composites out of reduced-precision scopes.
+pub(crate) fn full_precision<T>(f: impl FnOnce() -> T) -> T {
+    autocast(Precision::F32, f)
+}
+
 impl Tensor {
+    // Explicit cast edges keep both backward paths on the exact same saved
+    // values. In particular, the derivative of sigmoid uses the unrounded
+    // FP32 intermediate and the caller may leave autocast before backward.
+    pub(crate) fn autocast_unary(&self, op: impl FnOnce(&Self) -> Self) -> Option<Self> {
+        let p = current_precision();
+        (p != Precision::F32).then(|| full_precision(|| op(&self.round_to(p)).round_to(p)))
+    }
+
+    pub(crate) fn autocast_binary(&self, rhs: &Self, op: fn(&Self, &Self) -> Self) -> Option<Self> {
+        let p = current_precision();
+        (p != Precision::F32)
+            .then(|| full_precision(|| op(&self.round_to(p), &rhs.round_to(p)).round_to(p)))
+    }
+
     /// Round values through a selected format, returning FP32 storage on the
     /// original device. Gradients pass through the cast unchanged.
     pub fn round_to(&self, precision: Precision) -> Self {

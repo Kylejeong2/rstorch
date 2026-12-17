@@ -1,5 +1,5 @@
-//! Differentiable small dense linear algebra. Matrix operations accept one
-//! square matrix. Factorization and triangular solves use f64 internally.
+//! Differentiable small dense linear algebra on square matrices and batches.
+//! Factorization and triangular solves use f64 internally.
 
 use crate::Tensor;
 
@@ -446,4 +446,106 @@ pub fn vector_norm(x: &Tensor) -> Tensor {
             Ok(vec![g * (&scaled / vector_norm(&scaled))])
         },
     )
+}
+
+/// Solve independent systems with matching batch dimensions. For a matrix
+/// batch `[..., n, n]` the right side is `[..., n]` or `[..., n, k]`.
+pub fn batched_solve(a: &Tensor, b: &Tensor) -> Result<Tensor, String> {
+    batch(a, BatchOp::Solve(b))
+}
+
+/// Invert square matrices over any leading batch dimensions.
+pub fn batched_inv(a: &Tensor) -> Result<Tensor, String> {
+    batch(a, BatchOp::Inv)
+}
+
+/// Return one determinant per matrix, preserving leading batch dimensions.
+pub fn batched_det(a: &Tensor) -> Result<Tensor, String> {
+    batch(a, BatchOp::Det)
+}
+
+/// Return a lower Cholesky factor for every matrix in an SPD batch.
+pub fn batched_cholesky(a: &Tensor) -> Result<Tensor, String> {
+    batch(a, BatchOp::Cholesky)
+}
+
+#[derive(Clone, Copy)]
+enum BatchOp<'a> {
+    Solve(&'a Tensor),
+    Inv,
+    Det,
+    Cholesky,
+}
+
+fn batch(a: &Tensor, op: BatchOp<'_>) -> Result<Tensor, String> {
+    let [leading @ .., n, m] = a.shape() else {
+        return Err("expected square matrices [..., n, n]".into());
+    };
+    if n != m {
+        return Err("expected square matrices [..., n, n]".into());
+    }
+    let count = leading.iter().product::<usize>();
+    let shape = match op {
+        BatchOp::Solve(b) => {
+            if a.device_type() != b.device_type() {
+                return Err("solve requires both inputs on the same device".into());
+            }
+            if !matches!(b.shape().strip_prefix(leading), Some([rows] | [rows, _]) if rows == n) {
+                return Err(format!(
+                    "expected matching batch {leading:?} and RHS [{n}] or [{n}, k]"
+                ));
+            }
+            if count == 0 || *n == 0 {
+                // Keep both inputs connected to the empty output.
+                return Ok(a.reshape(b.shape()) + b);
+            }
+            b.shape()
+        }
+        BatchOp::Det => leading,
+        _ => a.shape(),
+    };
+    if count == 0 || *n == 0 {
+        return Ok(if matches!(op, BatchOp::Det) {
+            a.sum_dim(-1, false).sum_dim(-1, false) + 1.
+        } else {
+            a.reshape(shape)
+        });
+    }
+    let xs = a.reshape(&[count, *n, *n]);
+    let values = if let BatchOp::Solve(b) = op {
+        let mut rhs_shape = vec![count];
+        rhs_shape.extend_from_slice(&b.shape()[leading.len()..]);
+        batch_range(&xs, BatchOp::Solve(&b.reshape(&rhs_shape)), 0)?
+    } else {
+        batch_range(&xs, op, 0)?
+    };
+    Ok(values.reshape(shape))
+}
+
+// Splitting in halves bounds the total scatter-add work at O(B log B).
+// Narrowing each matrix from the entire batch would be quadratic in backward.
+fn batch_range(a: &Tensor, op: BatchOp<'_>, first: usize) -> Result<Tensor, String> {
+    let count = a.shape[0];
+    if count == 1 {
+        let x = a.squeeze_dim(0);
+        let value = match op {
+            BatchOp::Solve(b) => solve(&x, &b.squeeze_dim(0)),
+            BatchOp::Inv => inv(&x),
+            BatchOp::Det => det(&x),
+            BatchOp::Cholesky => cholesky(&x),
+        }
+        .map_err(|e| format!("matrix {first} in batch: {e}"))?;
+        return Ok(value.unsqueeze(0));
+    }
+    let part = |start, len| {
+        let x = a.narrow(0, start, len);
+        match op {
+            BatchOp::Solve(b) => {
+                batch_range(&x, BatchOp::Solve(&b.narrow(0, start, len)), first + start)
+            }
+            _ => batch_range(&x, op, first + start),
+        }
+    };
+    let mid = count / 2;
+    Ok(Tensor::cat(&[&part(0, mid)?, &part(mid, count - mid)?], 0))
 }

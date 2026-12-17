@@ -53,6 +53,10 @@ impl Embedding {
             }
             out.extend_from_slice(&table[id * width..(id + 1) * width]);
         }
+        let precision = crate::amp::current_precision();
+        if precision != crate::amp::Precision::F32 {
+            out = precision.round(&out);
+        }
         let padding = self.padding;
         let ids = std::sync::Arc::new(ids);
         let lookup = ids.clone();

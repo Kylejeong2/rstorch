@@ -183,6 +183,10 @@ pub(crate) enum Op {
     Expand = 15,
     Sign,
     ReverseDiv,
+    Silu,
+    SiluGrad,
+    Gelu,
+    GeluGrad,
 }
 
 #[derive(Clone)]

@@ -1,6 +1,17 @@
 #include <metal_stdlib>
 using namespace metal;
 
+// Normal CDF via Abramowitz-Stegun 7.1.26 for the erf form of GELU.
+// Use exp(-x*x/2) directly in the smaller tail to avoid cancellation.
+inline float normal_cdf(float x, float gaussian) {
+    if (x == 0.f) return 0.5f;
+    const float t = 1.f / (1.f + 0.23164192f * abs(x));
+    const float poly = ((((1.061405429f * t - 1.453152027f) * t + 1.421413741f)
+                       * t - 0.284496736f) * t + 0.254829592f) * t;
+    const float tail = 0.5f * poly * gaussian;
+    return x < 0.f ? tail : 1.f - tail;
+}
+
 // The opcode values follow device::Op. A zero rhs count selects the scalar.
 kernel void pointwise(device const float *x [[buffer(0)]],
                       device const float *rhs [[buffer(1)]],
@@ -35,6 +46,19 @@ kernel void pointwise(device const float *x [[buffer(0)]],
         case 14: out[i] = fmax(a, b); break;
         case 16: out[i] = a > 0.f ? 1.f : a < 0.f ? -1.f : 0.f; break;
         case 17: out[i] = b / a; break;
+        case 18:
+        case 19: {
+            const float s = 1.f / (1.f + exp(-a));
+            out[i] = p.z == 18 ? a * s : b * s * (1.f + a * (1.f - s));
+            break;
+        }
+        case 20:
+        case 21: {
+            const float gaussian = exp(-0.5f * a * a);
+            const float cdf = normal_cdf(a, gaussian);
+            out[i] = p.z == 20 ? a * cdf : b * (cdf + a * 0.39894228f * gaussian);
+            break;
+        }
     }
 }
 

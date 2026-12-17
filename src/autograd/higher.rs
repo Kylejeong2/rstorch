@@ -46,7 +46,7 @@ pub(crate) enum Rule {
     Clamp(f32, f32),
     Sigmoid,
     Silu,
-    Softplus,
+    Softplus(f32, f32),
     Gelu,
     Erf,
     Reduce(Option<i32>, f32),
@@ -364,6 +364,9 @@ impl Node {
                     .parents
                     .iter()
                     .map(|edge| {
+                        if edge.tensor.shape() == [0] {
+                            return g.narrow(*dim, start, 0).reshape(&[0]);
+                        }
                         let len = edge.tensor.size(*dim);
                         let part = g.narrow(*dim, start, len);
                         start += len;
@@ -423,7 +426,11 @@ impl Node {
                 let s = x.sigmoid();
                 g * &s * (1. + x * (1. - s))
             }
-            Softplus => g * a().sigmoid(),
+            Softplus(beta, threshold) => {
+                let z = a() * *beta;
+                let linear = mask(&z, |v| f32::from(v > *threshold));
+                g * (&linear + (1. - &linear) * z.sigmoid())
+            }
             Gelu => {
                 let x = a();
                 let cdf = ((&x * FRAC_1_SQRT_2).erf() + 1.) * 0.5;
@@ -443,7 +450,11 @@ impl Node {
                     (g - expand_reduction(&(g * &s).sum_dim(*dim, true), x, Some(*dim))) * s
                 }
             }
-            Logsumexp(dim) => expand_reduction(g, x, Some(*dim)) * a().softmax(*dim),
+            Logsumexp(dim) => {
+                let a = a();
+                let lse = a.logsumexp(*dim, true);
+                expand_reduction(g, x, Some(*dim)) * (a - lse).exp()
+            }
             Cumsum(dim) => {
                 if x.ndim == 0 {
                     g.clone()

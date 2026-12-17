@@ -32,6 +32,18 @@ extern "C" __global__ void map_values(
             case 14: out[i] = fmaxf(a, b); break;
             case 16: out[i] = a > 0.f ? 1.f : (a < 0.f ? -1.f : 0.f); break;
             case 17: out[i] = b / a; break;
+            case 18:
+            case 19: {
+                const float s = 1.f / (1.f + expf(-a));
+                out[i] = op == 18 ? a * s : b * s * (1.f + a * (1.f - s));
+                break;
+            }
+            case 20:
+            case 21: {
+                const float cdf = 0.5f * erfcf(-0.70710678f * a);
+                out[i] = op == 20 ? a * cdf : b * (cdf + a * 0.39894228f * expf(-0.5f * a * a));
+                break;
+            }
         }
     }
 }

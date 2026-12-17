@@ -404,6 +404,13 @@ impl<const MAX: bool> Module for Pool2d<MAX> {
         let [x] = *inputs else {
             return Err("Pool2d expects one input".into());
         };
+        let precision = crate::amp::current_precision();
+        if precision != crate::amp::Precision::F32 {
+            return crate::amp::full_precision(|| {
+                self.apply(&x.round_to(precision))
+                    .map(|y| y.round_to(precision))
+            });
+        }
         let win = self.window;
         let layout = win.layout(x)?;
         let Layout {
