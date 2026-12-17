@@ -5,7 +5,7 @@ use std::fmt;
 /// Feed the output of each layer into the next. Parameters are visited in
 /// insertion order. Checkpoints use the same numeric prefixes as nn.Sequential.
 pub struct Sequential {
-    layers: Vec<Box<dyn Module>>,
+    layers: Vec<Box<dyn Module + Send + Sync>>,
     training: bool,
 }
 
@@ -20,12 +20,12 @@ impl Sequential {
     /// Append a layer and return the model for method chaining.
     #[must_use]
     #[allow(clippy::should_implement_trait)]
-    pub fn add(mut self, layer: impl Module + 'static) -> Self {
+    pub fn add(mut self, layer: impl Module + Send + Sync + 'static) -> Self {
         self.push(layer);
         self
     }
 
-    pub fn push(&mut self, mut layer: impl Module + 'static) {
+    pub fn push(&mut self, mut layer: impl Module + Send + Sync + 'static) {
         layer.set_training(self.training);
         self.layers.push(Box::new(layer));
     }
@@ -58,7 +58,10 @@ impl Module for Sequential {
     }
 
     fn modules(&self) -> Vec<&dyn Module> {
-        self.layers.iter().map(Box::as_ref).collect()
+        self.layers
+            .iter()
+            .map(|layer| layer.as_ref() as &dyn Module)
+            .collect()
     }
 
     fn modules_mut(&mut self) -> Vec<&mut dyn Module> {

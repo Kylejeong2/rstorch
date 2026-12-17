@@ -170,8 +170,12 @@ pub trait Module: fmt::Display {
                 ));
             }
         }
-        for (name, tensor) in tensors {
-            tensor.set_data(state[&name].clone())?;
+        let updates = tensors
+            .iter()
+            .map(|(name, tensor)| tensor.prepare_update(state[name].clone().into()))
+            .collect::<Result<Vec<_>, _>>()?;
+        for update in updates {
+            update();
         }
         Ok(())
     }

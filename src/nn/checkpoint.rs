@@ -1,6 +1,6 @@
 //! SafeTensors checkpoints. [Module::save] and [Module::load] use f32 with
 //! exact shape, dtype and name checks. [save_as] and [load_cast] allow lower
-//! precision on disk. Computation and gradients still use f32.
+//! precision on disk. Master weights and gradients use f32.
 //!
 //! PyTorch's scalar BatchNorm update counter is always stored as i64.
 use super::Module;
@@ -133,6 +133,17 @@ pub fn load_cast(model: &mut (impl Module + ?Sized), path: impl AsRef<Path>) -> 
     load_weights(model, &std::fs::read(path)?, true)
 }
 
+/// Load a SafeTensors checkpoint from an already bounded byte slice.
+/// Accept half precision weights when `allow_cast` is set. All names, shapes,
+/// dtypes and device allocations are checked before updating any parameters.
+pub fn load_bytes(
+    model: &mut (impl Module + ?Sized),
+    bytes: &[u8],
+    allow_cast: bool,
+) -> io::Result<()> {
+    load_weights(model, bytes, allow_cast)
+}
+
 pub(super) fn load(model: &(impl Module + ?Sized), bytes: &[u8]) -> io::Result<()> {
     load_weights(model, bytes, false)
 }
@@ -178,8 +189,9 @@ fn load_weights(model: &(impl Module + ?Sized), bytes: &[u8], allow_cast: bool) 
         }
     }
 
-    for (name, weight) in weights {
-        let tensor = file.tensor(&name).map_err(invalid)?;
+    let mut updates = Vec::with_capacity(weights.len());
+    for (name, weight) in &weights {
+        let tensor = file.tensor(name).map_err(invalid)?;
         let data = tensor.data();
         let values = match tensor.dtype() {
             Dtype::F32 => data
@@ -203,7 +215,15 @@ fn load_weights(model: &(impl Module + ?Sized), bytes: &[u8], allow_cast: bool) 
             Dtype::I64 => vec![i64::from_le_bytes(data.try_into().map_err(invalid)?) as f32],
             _ => unreachable!("validated checkpoint dtype"),
         };
-        weight.tensor.set_data(values).map_err(invalid)?;
+        updates.push(
+            weight
+                .tensor
+                .prepare_update(values.into())
+                .map_err(invalid)?,
+        );
+    }
+    for update in updates {
+        update();
     }
     Ok(())
 }

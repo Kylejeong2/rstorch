@@ -4,6 +4,7 @@ pub mod amp;
 pub mod autograd;
 pub mod device;
 pub mod distributed;
+pub mod inference;
 pub mod linalg;
 pub mod nn;
 pub mod optim;
