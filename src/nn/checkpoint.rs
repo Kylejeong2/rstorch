@@ -183,16 +183,22 @@ fn load_weights(model: &(impl Module + ?Sized), bytes: &[u8], allow_cast: bool) 
         let data = tensor.data();
         let values = match tensor.dtype() {
             Dtype::F32 => data
-                .chunks_exact(4)
-                .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|bytes| f32::from_le_bytes(*bytes))
                 .collect(),
             Dtype::F16 => data
-                .chunks_exact(2)
-                .map(|bytes| f16::from_le_bytes(bytes.try_into().unwrap()).to_f32())
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|bytes| f16::from_le_bytes(*bytes).to_f32())
                 .collect(),
             Dtype::BF16 => data
-                .chunks_exact(2)
-                .map(|bytes| bf16::from_le_bytes(bytes.try_into().unwrap()).to_f32())
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|bytes| bf16::from_le_bytes(*bytes).to_f32())
                 .collect(),
             Dtype::I64 => vec![i64::from_le_bytes(data.try_into().map_err(invalid)?) as f32],
             _ => unreachable!("validated checkpoint dtype"),

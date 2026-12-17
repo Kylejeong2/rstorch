@@ -6,7 +6,7 @@ use rstorch::prelude::*;
 fn images() -> (Tensor, Tensor) {
     let x = Tensor::randn(&[16, 1, 8, 8]) * 0.1;
     x.update_data(|data| {
-        for (i, image) in data.chunks_exact_mut(64).enumerate() {
+        for (i, image) in data.as_chunks_mut::<64>().0.iter_mut().enumerate() {
             let offset = i / 2;
             for j in 0..8 {
                 let pixel = if i % 2 == 0 {

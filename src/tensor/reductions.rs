@@ -4,13 +4,13 @@ use std::sync::Arc;
 // Independent lanes allow SIMD and keep long sums accurate.
 fn sum(x: &[f32]) -> f32 {
     let mut sums = [0f64; 8];
-    let mut chunks = x.chunks_exact(8);
-    for chunk in &mut chunks {
+    let (chunks, remainder) = x.as_chunks::<8>();
+    for chunk in chunks {
         for i in 0..8 {
             sums[i] += chunk[i] as f64;
         }
     }
-    (sums.iter().sum::<f64>() + chunks.remainder().iter().map(|&v| v as f64).sum::<f64>()) as f32
+    (sums.iter().sum::<f64>() + remainder.iter().map(|&v| v as f64).sum::<f64>()) as f32
 }
 
 #[derive(Clone, Copy)]
