@@ -1,6 +1,6 @@
 //! Trainable layers, loss functions, and checkpoint support.
 pub mod activation;
-mod checkpoint;
+pub mod checkpoint;
 pub mod functional;
 pub mod loss;
 pub mod module;
