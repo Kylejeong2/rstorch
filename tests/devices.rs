@@ -57,6 +57,7 @@ fn products(device: Device) {
         (vec![7], vec![7]),
         (vec![2, 3, 7], vec![7]),
         (vec![7], vec![2, 7, 5]),
+        (vec![10], vec![5, 5, 10, 5]),
         (vec![5, 3, 7], vec![5, 7, 11]),
         (vec![1, 3, 7], vec![5, 7, 11]),
         (vec![5, 3, 7], vec![1, 7, 11]),
@@ -263,29 +264,30 @@ fn cuda_backend() {
 #[test]
 #[ignore = "requires an NVIDIA GPU with NVRTC"]
 fn tiny_batched_products_keep_fp32_contraction_order() -> Result<(), String> {
-    for mask in 0..12 {
-        let (m, k, n) = (3, 5, 7);
-        let matrix = |rows, cols, single, transpose| -> Result<Tensor, String> {
-            let b = if single { 1 } else { 4 };
-            if transpose {
-                Ok((values(&[b, cols, rows]) * 8.5)
-                    .to(Device::Cuda)?
-                    .transpose_dims(1, 2))
-            } else {
-                (values(&[b, rows, cols]) * 8.5).to(Device::Cuda)
+    for (m, k, n) in [(3, 5, 7), (1, 10, 5), (7, 32, 1)] {
+        for mask in 0..12 {
+            let matrix = |rows, cols, single, transpose| -> Result<Tensor, String> {
+                let b = if single { 1 } else { 4 };
+                if transpose {
+                    Ok((values(&[b, cols, rows]) * 8.5)
+                        .to(Device::Cuda)?
+                        .transpose_dims(1, 2))
+                } else {
+                    (values(&[b, rows, cols]) * 8.5).to(Device::Cuda)
+                }
+            };
+            let x = matrix(m, k, mask & 4 != 0, mask & 1 != 0)?;
+            let y = matrix(k, n, mask & 8 != 0, mask & 2 != 0)?;
+            let product = x.matmul(&y).to_vec();
+            let (x, y) = (x.to_vec(), y.to_vec());
+            for (idx, &actual) in product.iter().enumerate() {
+                let (batch, row, col) = (idx / (m * n), idx / n % m, idx % n);
+                let expected = (0..k).fold(0f32, |sum, j| {
+                    sum + x[((batch * m + row) * k + j) % x.len()]
+                        * y[((batch * k + j) * n + col) % y.len()]
+                });
+                assert_eq!(actual, expected, "layout {mask}, element {idx}");
             }
-        };
-        let x = matrix(m, k, mask & 4 != 0, mask & 1 != 0)?;
-        let y = matrix(k, n, mask & 8 != 0, mask & 2 != 0)?;
-        let product = x.matmul(&y).to_vec();
-        let (x, y) = (x.to_vec(), y.to_vec());
-        for (idx, &actual) in product.iter().enumerate() {
-            let (batch, row, col) = (idx / (m * n), idx / n % m, idx % n);
-            let expected = (0..k).fold(0f32, |sum, j| {
-                sum + x[((batch * m + row) * k + j) % x.len()]
-                    * y[((batch * k + j) * n + col) % y.len()]
-            });
-            assert_eq!(actual, expected, "layout {mask}, element {idx}");
         }
     }
     Ok(())

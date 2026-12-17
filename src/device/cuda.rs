@@ -254,7 +254,9 @@ impl Buffer {
 
         // Small batches use one lane per output and a fixed FP32 reduction
         // order. Avoid the overhead and reassociation of a tiled BLAS kernel.
-        if spec.batch > 1 && spec.m.max(spec.n).max(spec.k) <= 8 {
+        let tiny_matrix = spec.m.max(spec.n).max(spec.k) <= 8;
+        let short_vector = spec.m.min(spec.n) == 1 && spec.m.max(spec.n).max(spec.k) <= 32;
+        if spec.batch > 1 && (tiny_matrix || short_vector) {
             let (m, k, n) = (spec.m as u32, spec.k as u32, spec.n as u32);
             let flags = u32::from(spec.trans_a)
                 | (u32::from(spec.trans_b) << 1)
