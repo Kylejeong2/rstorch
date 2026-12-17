@@ -14,13 +14,13 @@ rand_distr = "0.4"
 libm = "0.2"
 half = "2.7"
 safetensors = "0.8"
-rand = "0.8"
+rand = "0.8.6"
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = "1.0.157"
 flate2 = "1.0"
-reqwest = { version = "0.11", features = ["blocking"], optional = true }
-tar = { version = "0.4", optional = true }
-zip = { version = "0.6", default-features = false, features = ["deflate"], optional = true }
+reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "native-tls"], optional = true }
+tar = { version = "0.4.45", optional = true }
+zip = { version = "9.0.5", default-features = false, features = ["deflate-flate2"], optional = true }
 
 cudarc = { version = "0.19.10", optional = true, default-features = false, features = ["std", "cublas", "nvrtc", "dynamic-loading", "cuda-12000"] }
 
