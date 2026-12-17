@@ -1,5 +1,6 @@
 //! Dense embeddings, layer normalization and attention. Sequences are batch first.
 
+use super::derivatives::{linearized, norm_grad, Normalization};
 use super::{functional::dropout, Linear, Module, Parameter, ParameterTensor};
 use crate::Tensor;
 use std::fmt;
@@ -53,17 +54,33 @@ impl Embedding {
             out.extend_from_slice(&table[id * width..(id + 1) * width]);
         }
         let padding = self.padding;
-        Ok(Tensor::from_op(out, &out_shape, &[weight], move |grad| {
-            let mut dw = vec![0.; vocab * width];
-            for (&id, row) in ids.iter().zip(grad.chunks_exact(width)) {
-                if Some(id) != padding {
-                    for (d, &g) in dw[id * width..(id + 1) * width].iter_mut().zip(row) {
-                        *d += g;
+        let ids = std::sync::Arc::new(ids);
+        let lookup = ids.clone();
+        Ok(linearized(
+            out,
+            &out_shape,
+            weight,
+            move |values| {
+                let mut rows = vec![0.; lookup.len() * width];
+                for (&id, row) in lookup.iter().zip(rows.chunks_exact_mut(width)) {
+                    if Some(id) != padding {
+                        row.copy_from_slice(&values[id * width..(id + 1) * width]);
                     }
                 }
-            }
-            vec![dw]
-        }))
+                rows
+            },
+            move |grad| {
+                let mut dw = vec![0.; vocab * width];
+                for (&id, row) in ids.iter().zip(grad.chunks_exact(width)) {
+                    if Some(id) != padding {
+                        for (d, &g) in dw[id * width..(id + 1) * width].iter_mut().zip(row) {
+                            *d += g;
+                        }
+                    }
+                }
+                dw
+            },
+        ))
     }
 }
 
@@ -176,7 +193,8 @@ impl Module for LayerNorm {
             }
         }
         let need_dx = x.requires_grad();
-        Ok(Tensor::from_op(
+        let eps = self.eps;
+        Ok(Tensor::from_op_with_vjp(
             out,
             x.shape(),
             &[x, weight, bias],
@@ -215,6 +233,7 @@ impl Module for LayerNorm {
                 }
                 vec![dx, dw, db]
             },
+            move |args, g| norm_grad(args, g, eps, &Normalization::Layer),
         ))
     }
 
@@ -293,11 +312,12 @@ fn attention(
             }
             out
         };
-        Tensor::from_op(
+        linearized(
             mask(&scores.data(), f32::NEG_INFINITY),
             scores.shape(),
-            &[&scores],
-            move |g| vec![mask(g, 0.)],
+            &scores,
+            move |g| mask(g, 0.),
+            move |g| mask(g, 0.),
         )
     } else {
         scores.scalar_mul(scale)

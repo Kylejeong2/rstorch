@@ -192,9 +192,15 @@ impl SparseMatrix {
             merged[i] = v.len() - 1;
             v[merged[i]] += values[i];
         }
-        let values = Tensor::from_op(v, &[r.len()], &[&self.values], move |g| {
-            vec![merged.iter().map(|&i| g[i]).collect()]
-        });
+        let merged = std::sync::Arc::new(merged);
+        let select = merged.clone();
+        let values = Tensor::from_op_with_vjp(
+            v,
+            &[r.len()],
+            &[&self.values],
+            move |g| vec![merged.iter().map(|&i| g[i]).collect()],
+            move |_, g| Ok(vec![g.index_select(0, &select)]),
+        );
         Self {
             shape: self.shape,
             rows: Rows::Coordinates(r.into()),
@@ -254,7 +260,8 @@ impl SparseMatrix {
         let values = self.values.data();
         let (rows, cols) = (self.rows.clone(), self.columns.clone());
         rows.visit(|i, r| out[r * n + cols[i]] += values[i]);
-        Ok(Tensor::from_op(
+        let (saved_rows, saved_cols) = (rows.clone(), cols.clone());
+        Ok(Tensor::from_op_with_vjp(
             out,
             &self.shape,
             &[&self.values],
@@ -262,6 +269,11 @@ impl SparseMatrix {
                 let mut dv = vec![0.; cols.len()];
                 rows.visit(|i, r| dv[i] = g[r * n + cols[i]]);
                 vec![dv]
+            },
+            move |_, g| {
+                let mut offsets = vec![0; saved_cols.len()];
+                saved_rows.visit(|i, r| offsets[i] = r * n + saved_cols[i]);
+                Ok(vec![g.reshape(&[g.numel]).index_select(0, &offsets)])
             },
         ))
     }
@@ -293,7 +305,8 @@ impl SparseMatrix {
         let saved_x = self.values.requires_grad().then_some(x);
         let saved_v = rhs.requires_grad().then_some(v);
         let count = rhs.numel;
-        Ok(Tensor::from_op(
+        let (saved_rows, saved_cols) = (rows.clone(), cols.clone());
+        Ok(Tensor::from_op_with_vjp(
             out,
             &shape,
             &[&self.values, rhs],
@@ -314,6 +327,24 @@ impl SparseMatrix {
                     }
                 });
                 vec![dv, dx]
+            },
+            move |args, g| {
+                // dV is a row-wise dot product at each stored entry. Keep
+                // dX sparse on the left so repeated derivatives scale with nnz.
+                let matrix = SparseMatrix {
+                    shape: [m, k],
+                    rows: saved_rows.clone(),
+                    columns: saved_cols.clone(),
+                    values: args[0].clone(),
+                };
+                let coo = matrix.to_coo();
+                let dy = g
+                    .reshape(&[m, n])
+                    .index_select(0, coo.row_indices().unwrap());
+                let x = args[1].reshape(&[k, n]).index_select(0, &saved_cols);
+                let dv = dy.mul(&x).sum_dim(1, false);
+                let dx = matrix.transpose().matmul(g)?;
+                Ok(vec![dv, dx])
             },
         ))
     }

@@ -238,6 +238,9 @@ impl Lu {
 /// Returns an error for singular systems, invalid shapes and nonfinite values.
 pub fn solve(a: &Tensor, b: &Tensor) -> Result<Tensor, String> {
     let n = size(a)?;
+    if a.device_type() != b.device_type() {
+        return Err("solve requires both inputs on the same device".into());
+    }
     let cols = match b.shape() {
         &[rows] if rows == n => 1,
         &[rows, cols] if rows == n => cols,
@@ -250,7 +253,7 @@ pub fn solve(a: &Tensor, b: &Tensor) -> Result<Tensor, String> {
     }
     lu.solve(&mut x, cols);
     let (ga, gb) = (a.requires_grad(), b.requires_grad());
-    Ok(Tensor::from_op(
+    Ok(Tensor::from_op_with_vjp(
         checked_output(&x)?,
         b.shape(),
         &[a, b],
@@ -277,12 +280,19 @@ pub fn solve(a: &Tensor, b: &Tensor) -> Result<Tensor, String> {
             };
             vec![da, db]
         },
+        move |inputs, g| {
+            let (a, b) = (&inputs[0], &inputs[1]);
+            let x = solve(a, b)?;
+            let db = solve(&a.transpose(), g)?;
+            let da = -db.reshape(&[n, cols]).matmul_t(&x.reshape(&[n, cols]));
+            Ok(vec![da, db])
+        },
     ))
 }
 
 /// Invert a nonsingular square matrix by solving against the identity.
 pub fn inv(a: &Tensor) -> Result<Tensor, String> {
-    solve(a, &Tensor::eye(size(a)?))
+    solve(a, &Tensor::eye(size(a)?).to(a.device_type())?)
 }
 
 /// Scalar determinant. At singular matrices the gradient uses cofactors.
@@ -293,7 +303,7 @@ pub fn det(a: &Tensor) -> Result<Tensor, String> {
     } else {
         0.
     };
-    Ok(Tensor::from_op(
+    Ok(Tensor::from_op_with_vjp(
         checked_output(&[d])?,
         &[],
         &[a],
@@ -304,7 +314,38 @@ pub fn det(a: &Tensor) -> Result<Tensor, String> {
                 .map(|v| v as f32)
                 .collect()]
         },
+        move |inputs, g| {
+            let a = &inputs[0];
+            let n = a.shape[0];
+            let cofactor = if n <= 1 {
+                a.ones_like()?
+            } else if (d as f32).is_normal() {
+                let rhs = det(a)? * Tensor::eye(n).to(a.device_type())?;
+                solve(&a.transpose(), &rhs)?
+            } else {
+                // The inverse formula is invalid at singular points and loses
+                // precision on determinant underflow. Signed minors preserve
+                // mixed partials even where every cofactor is zero.
+                cofactor_minors(a, n)?
+            };
+            Ok(vec![g * cofactor])
+        },
     ))
+}
+
+fn cofactor_minors(a: &Tensor, n: usize) -> Result<Tensor, String> {
+    let indices: Vec<Vec<_>> = (0..n)
+        .map(|skip| (0..n).filter(|&i| i != skip).collect())
+        .collect();
+    let mut minors = Vec::with_capacity(a.numel);
+    for (i, rows) in indices.iter().enumerate() {
+        let block = a.index_select(0, rows);
+        for (j, cols) in indices.iter().enumerate() {
+            let minor = det(&block.index_select(1, cols))?;
+            minors.push(if (i + j) % 2 == 0 { minor } else { -minor });
+        }
+    }
+    Ok(Tensor::stack(&minors.iter().collect::<Vec<_>>(), 0).reshape(a.shape()))
 }
 
 /// Lower Cholesky factor of a symmetric positive definite matrix.
@@ -330,7 +371,7 @@ pub fn cholesky(a: &Tensor) -> Result<Tensor, String> {
             }
         }
     }
-    Ok(Tensor::from_op(
+    Ok(Tensor::from_op_with_vjp(
         checked_output(&l)?,
         a.shape(),
         &[a],
@@ -356,10 +397,24 @@ pub fn cholesky(a: &Tensor) -> Result<Tensor, String> {
             triangular(&l, n, &mut da, n, Triangle::Lower, true);
             vec![da.into_iter().map(|v| v as f32).collect()]
         },
+        move |inputs, g| {
+            let lt = cholesky(&inputs[0])?.transpose();
+            let mut lower = vec![0.; n * n];
+            for i in 0..n {
+                lower[i * n..i * n + i].fill(1.);
+                lower[i * n + i] = 0.5;
+            }
+            let mask = Tensor::from_vec(lower, &[n, n])?.to(lt.device_type())?;
+            let half = lt.matmul(g) * mask;
+            let symmetric = (&half + half.transpose()) * 0.5;
+            let left = solve(&lt, &symmetric)?;
+            Ok(vec![solve(&lt, &left.transpose())?])
+        },
     ))
 }
 
 /// Euclidean norm of all elements, with the zero subgradient at the origin.
+/// Higher derivatives at the origin are undefined and return an error.
 pub fn vector_norm(x: &Tensor) -> Tensor {
     let values = x.data();
     let norm = values
@@ -367,8 +422,28 @@ pub fn vector_norm(x: &Tensor) -> Tensor {
         .map(|&v| (v as f64).powi(2))
         .sum::<f64>()
         .sqrt();
-    Tensor::from_op(vec![norm as f32], &[], &[x], move |g| {
-        let scale = if norm == 0. { 0. } else { g[0] as f64 / norm };
-        vec![values.iter().map(|&v| (v as f64 * scale) as f32).collect()]
-    })
+    Tensor::from_op_with_vjp(
+        vec![norm as f32],
+        &[],
+        &[x],
+        move |g| {
+            let scale = if norm == 0. { 0. } else { g[0] as f64 / norm };
+            vec![values.iter().map(|&v| (v as f64 * scale) as f32).collect()]
+        },
+        move |inputs, g| {
+            let x = &inputs[0];
+            if x.numel == 0 {
+                return Ok(vec![x.zeros_like()?]);
+            }
+            if norm == 0. || !norm.is_finite() {
+                return Err(
+                    "vector_norm requires finite nonzero norm for higher derivatives".into(),
+                );
+            }
+            // Normalize at a fixed scale to keep the squared denominator in
+            // range when differentiating x / ||x|| again.
+            let scaled = x / (norm as f32).clamp(f32::MIN_POSITIVE, f32::MAX);
+            Ok(vec![g * (&scaled / vector_norm(&scaled))])
+        },
+    )
 }

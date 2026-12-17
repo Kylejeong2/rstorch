@@ -1,5 +1,6 @@
 //! Convolution, pooling, and batch normalization for channel-first tensors.
 
+use super::derivatives::{linearized, norm_grad, Normalization};
 use super::{Module, Parameter, ParameterTensor};
 use crate::Tensor;
 use std::fmt;
@@ -136,20 +137,22 @@ impl Layout {
             .iter()
             .try_fold(1usize, |a, &b| a.checked_mul(b))
             .ok_or("convolution workspace size overflows")?;
-        let mut cols = vec![0.; count];
-        let data = x.data();
-        self.runs(win, |i, j, len| {
-            let row = &mut cols[j..j + len];
-            if stride == 1 {
-                row.copy_from_slice(&data[i..i + len]);
-            } else {
-                for (k, elt) in row.iter_mut().enumerate() {
-                    *elt = data[i + k * stride];
+        let unfold = move |data: &[f32]| {
+            let mut cols = vec![0.; count];
+            self.runs(win, |i, j, len| {
+                let row = &mut cols[j..j + len];
+                if stride == 1 {
+                    row.copy_from_slice(&data[i..i + len]);
+                } else {
+                    for (k, elt) in row.iter_mut().enumerate() {
+                        *elt = data[i + k * stride];
+                    }
                 }
-            }
-        });
+            });
+            cols
+        };
         let size = x.numel;
-        Ok(Tensor::from_op(cols, &shape, &[x], move |g| {
+        Ok(linearized(unfold(&x.data()), &shape, x, unfold, move |g| {
             let mut dx = vec![0.; size];
             self.runs(win, |i, j, len| {
                 let row = &g[j..j + len];
@@ -163,7 +166,7 @@ impl Layout {
                     }
                 }
             });
-            vec![dx]
+            dx
         }))
     }
 
@@ -446,24 +449,46 @@ impl<const MAX: bool> Module for Pool2d<MAX> {
                 values[out] = sum / divisor((right - left) * (bottom - top));
             }
         });
-        Ok(Tensor::from_op(values, shape, &[x], move |g| {
-            let mut dx = vec![0.; size];
-            if MAX {
-                for (&i, &v) in indices.iter().zip(g) {
-                    dx[i] += v;
+        let indices = std::sync::Arc::new(indices);
+        let selected = indices.clone();
+        Ok(linearized(
+            values,
+            shape,
+            x,
+            move |g| {
+                if MAX {
+                    return selected.iter().map(|&index| g[index]).collect();
                 }
-            } else {
-                layout.pool_windows(win, |out, base, top, bottom, left, right| {
-                    let part = g[out] / divisor((right - left) * (bottom - top));
+                let mut out = vec![0.; n * c * oh * ow];
+                layout.pool_windows(win, |i, base, top, bottom, left, right| {
                     for y in top..bottom {
-                        for d in &mut dx[base + y * w + left..base + y * w + right] {
-                            *d += part;
-                        }
+                        out[i] += g[base + y * w + left..base + y * w + right]
+                            .iter()
+                            .sum::<f32>();
                     }
+                    out[i] /= divisor((right - left) * (bottom - top));
                 });
-            }
-            vec![dx]
-        }))
+                out
+            },
+            move |g| {
+                let mut dx = vec![0.; size];
+                if MAX {
+                    for (&i, &v) in indices.iter().zip(g) {
+                        dx[i] += v;
+                    }
+                } else {
+                    layout.pool_windows(win, |out, base, top, bottom, left, right| {
+                        let part = g[out] / divisor((right - left) * (bottom - top));
+                        for y in top..bottom {
+                            for d in &mut dx[base + y * w + left..base + y * w + right] {
+                                *d += part;
+                            }
+                        }
+                    });
+                }
+                dx
+            },
+        ))
     }
     fn is_training(&self) -> bool {
         self.training
@@ -614,7 +639,16 @@ impl<const D: usize> Module for BatchNorm<D> {
             );
         }
         let need_dx = input.requires_grad();
-        Ok(Tensor::from_op(
+        let eps = self.eps;
+        let mode = if training {
+            Normalization::Batch
+        } else {
+            Normalization::FrozenBatch {
+                mean: mean.iter().map(|&v| v as f32).collect(),
+                inv: inv.iter().map(|&v| v as f32).collect(),
+            }
+        };
+        Ok(Tensor::from_op_with_vjp(
             output,
             input.shape(),
             &[input, weight, bias],
@@ -660,6 +694,7 @@ impl<const D: usize> Module for BatchNorm<D> {
                     db.into_iter().map(|v| v as f32).collect(),
                 ]
             },
+            move |args, g| norm_grad(args, g, eps, &mode),
         ))
     }
 

@@ -110,3 +110,25 @@ fn invalid_sparse_layouts_and_shapes_are_rejected() {
     assert!(a.matmul(&Tensor::ones(&[2])).is_err());
     assert!(a.matmul(&Tensor::ones(&[3])).is_err());
 }
+
+#[test]
+fn sparse_hessian_matches_materialized_product_with_duplicates() -> Result<(), String> {
+    let (matrix, v) = example();
+    let x = (Tensor::arange(10) * 0.125).reshape(&[5, 2]).with_grad();
+    let csr = matrix.to_csr()?;
+    let second = |out: Tensor| {
+        rstorch::autograd::hessian_vector_product(
+            &out.square().sum_all(),
+            &[&v, &x],
+            &[&Tensor::ones(v.shape()), &Tensor::ones(x.shape())],
+        )
+    };
+    let dense = second(matrix.to_dense()?.matmul(&x))?;
+    for sparse in [matrix, csr] {
+        let actual = second(sparse.matmul(&x)?)?;
+        for (a, b) in actual.iter().zip(&dense) {
+            assert_eq!(a.as_ref().unwrap().to_vec(), b.as_ref().unwrap().to_vec());
+        }
+    }
+    Ok(())
+}
