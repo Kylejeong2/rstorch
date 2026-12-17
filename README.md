@@ -2,7 +2,7 @@
 
 Train PyTorch-style models in Rust on CPU, Metal or CUDA. The default CPU build needs no Python, LibTorch or C++ compiler. GPU features use native device libraries and runtime-compiled shaders.
 
-On an M4 Pro, rstorch had the lower median time on [seven CPU matrix products](BENCHMARKS.md) against PyTorch 2.15.0. The 512 × 512 result was close enough to flip between runs. See the full results and hardware limits before picking a backend.
+On an M4 Pro, rstorch had the lower median time on [seven FP32 matrix products](BENCHMARKS.md) against PyTorch 2.15.0 on both CPU and Metal. The two largest Metal products were within 1.5%. See the paired results and hardware limits before picking a backend.
 
 The [MNIST example](examples/mnist.rs) trains a 784 → 128 → 10 classifier from scratch. With seed 42 it classified **9,654 of 10,000 test images** correctly after three passes over the 60,000 training images on an M4 Pro. To try it, run the following from this checkout.
 
@@ -90,7 +90,9 @@ assert_eq!(scores.shape(), &[16, 8]);
 | --- | --- |
 | `Device::Cpu` | Rust kernels with runtime dispatch to an SME2 kernel on compatible Apple CPUs |
 | `Device::Metal` | macOS, the `metal` feature, a Metal GPU supporting MPS and a working runtime shader compiler. Tested on M4 Pro |
-| `Device::Cuda` | The `cuda` feature, default NVIDIA adapter, CUDA 12 driver support, cuBLAS and NVRTC shared libraries. Hardware execution still needs verification |
+| `Device::cuda(i)` | The `cuda` feature, CUDA 12 driver support, cuBLAS and NVRTC shared libraries. `Device::Cuda` selects ordinal zero. Hardware execution still needs verification |
+
+Use `Device::cuda_count()?` to enumerate visible NVIDIA devices. Names such as `cuda:1` use CUDA runtime order.
 
 Use `Device::check()` on the chosen device for a diagnostic or `is_available()` for a boolean. Explicit requests for an unavailable device fail. Call `device.synchronize()?` before stopping a GPU timer.
 
@@ -98,17 +100,85 @@ Dense GPU buffers persist across compatible matrix products, linear layers, comm
 
 Other operations use a CPU implementation and transfer the output back. Examples include irregular indexing, many permutations, complex broadcasts, normalization, GELU, convolution patch extraction and pooling. Class-index cross entropy validates labels on the host and builds a dense target mask. Compare `rstorch::device::readback_bytes()` on the same thread before and after a region to check for copies into host vectors.
 
+## Mixed precision
+
+Use [`amp::autocast`](src/amp.rs) to select FP16 or BF16 inputs for dense matrix products and linear layers. Each product saves its precision for backward. Weights, accumulators, outputs, reductions and gradient storage stay in FP32.
+
+CPU rounds the operands and runs an FP32 reference product. Metal casts tiles in the shader and CUDA packs inputs for cuBLAS. `Tensor::round_to` explicitly rounds a tensor through a selected format.
+
+```rust
+use rstorch::{amp::{autocast, GradScaler, Precision}, prelude::*};
+
+let device = Device::Cpu;
+device.check_precision(Precision::F16)?;
+let x = Tensor::ones(&[8, 3]).to(device)?;
+let w = Tensor::ones(&[3, 1]).to(device)?.with_grad();
+let mut opt = optim::AdamW::new(vec![w.clone()], 0.001);
+let mut scaler = GradScaler::new(128., 2000)?;
+opt.zero_grad();
+let loss = autocast(Precision::F16, || x.matmul(&w).square().mean_all());
+scaler.scale(&loss).backward();
+let updated = scaler.step(&mut opt);
+assert!(updated);
+# Ok::<(), String>(())
+```
+
+The scaler unscales gradients, skips the whole update on overflow and adjusts the scale. `step_with` accepts a callback for clipping after unscaling. Save the scaler with Serde alongside optimizer state.
+
+The GPU check reads one f32 flag per device. Probe support before training, especially for BF16. The Metal kernels require Apple GPU family 7 or later and BF16 needs Metal 3.1. CUDA BF16 products require compute capability 8.0 or later.
+
+## Higher-order derivatives
+
+Use `autograd::grad_create_graph` to differentiate a gradient again, or compute a Hessian-vector product directly. Both return an optional tensor per input and leave leaf gradients untouched.
+
+```rust
+use rstorch::{autograd::{grad_create_graph, hessian_vector_product}, Tensor};
+let x = Tensor::of_slice(&[2., 3.]).with_grad();
+let loss = x.pow(3.).sum_all();
+let dx = grad_create_graph(&loss, &[&x], None)?.remove(0).unwrap();
+assert_eq!(dx.to_vec(), [12., 27.]);
+let direction = Tensor::of_slice(&[1., -1.]);
+let hv = hessian_vector_product(&loss, &[&x], &[&direction])?;
+assert_eq!(hv[0].as_ref().unwrap().to_vec(), [12., -18.]);
+# Ok::<(), String>(())
+```
+
+The [derivative tests](tests/higher_order.rs) cover repeated differentiation, shared parameters, losses and dense linear algebra. [Neural layer tests](tests/neural_derivatives.rs) compare Hessian products with finite differences.
+
+Use `Tensor::from_op_with_vjp` for a custom operation with a differentiable backward rule. A custom `from_op` alone supports first-order gradients. Missing higher-order rules and undefined higher derivatives such as the vector norm at zero return errors.
+
+## Train across devices
+
+The [data-parallel example](examples/data_parallel.rs) shards 257 samples and fits the same linear model on each worker. Run any of these configurations from the crate root.
+
+```sh
+cargo run --locked --release --example data_parallel
+cargo run --locked --release --features metal --example data_parallel -- host cpu metal
+cargo run --locked --release --features cuda --example data_parallel -- host cuda:0 cuda:1
+cargo run --locked --release --features nccl --example data_parallel -- nccl cuda:0 cuda:1
+```
+
+`distributed::run_on_devices` creates one thread per rank in a single process. Assign each GPU to one rank.
+
+`Backend::Host` stages collective data on the CPU. `Backend::Nccl` requires CUDA and a discoverable `libnccl.so` from the NCCL development package. It groups broadcasts and reductions on contiguous CUDA buffers. A missing library or invalid group returns an error.
+
+Create a separate model on each rank. `DistributedDataParallel::with_group` moves the model and broadcasts rank zero's parameters and buffers. Build the optimizer afterward.
+
+Call `broadcast_buffers()` before a forward pass to refresh running statistics. Call `sync_gradients()` after backward for equal batches or `sync_gradients_weighted(local_samples)` for unequal nonempty batches with mean losses. With loss scaling, start all ranks at the same scale and synchronize gradients before `scaler.step` so they agree on skipped steps.
+
+All ranks must call collectives in the same order with matching parameter names, shapes and active gradients. Timeouts bound the rendezvous and waiting for NCCL responses. A stalled driver call can continue in its worker thread.
+
 ## Move weights between Rust and PyTorch
 
 Define the same model on each side. Python can write its state with `safetensors.torch.save_file(model.state_dict(), "model.safetensors")`. Rust loads it with `model.load("model.safetensors")?` and writes it back with `model.save("updated.safetensors")?`.
 
 The loader validates names, shapes and dtypes before loading. It accepts f32 weights and buffers, plus scalar i64 BatchNorm counters up to 2²⁴. Sequential layers use names like `0.weight`.
 
-For mixed FP16, BF16 and f32 SafeTensors, use `nn::checkpoint::load_cast(&mut model, path)?`. To export a smaller file, use `nn::checkpoint::save_as(&model, path, nn::checkpoint::WeightDtype::F16)?`. The conversion happens at the file boundary and computation stays in f32.
+For mixed FP16, BF16 and f32 SafeTensors, use `nn::checkpoint::load_cast(&mut model, path)?`. To export a smaller file, use `nn::checkpoint::save_as(&model, path, nn::checkpoint::WeightDtype::F16)?`. Checkpoint conversion is independent of autocast. Loaded weights use f32 storage.
 
 The legacy JSON format uses positional keys and only stores flattened values. Optimizer state is separate and can be serialized with Serde using `optimizer.state_dict()`.
 
-Run the [live comparison](scripts/parity.py) to check both directions. It runs five AdamW steps in each framework on the same inputs and checks logits, loss, input gradients, parameter gradients and final weights. Python is only needed for these optional comparisons.
+Run the [live comparison](scripts/parity.py) to check both directions. It runs five AdamW steps in each framework on the same inputs and checks logits, loss, input and parameter gradients, Hessian-vector products and final weights. Add `--mixed` to check reduced-precision products and gradients. Python is only needed for these optional comparisons.
 
 ```sh
 uv run --python 3.12 --with torch --with safetensors --with numpy scripts/parity.py
@@ -119,20 +189,20 @@ uv run --python 3.12 --with torch --with safetensors --with numpy scripts/parity
 | Area | Implemented |
 | --- | --- |
 | Tensors | Dense f32, broadcasting, batched matrix products, strided permutations, reshape, indexing, gather, split, concatenate, stack, reductions, top-k and sorting |
-| Autograd | First-order reverse mode, custom operations, explicit upstream gradients, `autograd::grad`, shared weights, `retain_grad`, `detach` and thread-local `no_grad` |
+| Autograd | Reverse mode, higher-order derivatives, custom vector-Jacobian products, explicit upstream gradients, `autograd::grad`, shared weights, `retain_grad`, `detach` and thread-local `no_grad` |
 | Layers | Linear, Sequential, Flatten, activations, Dropout, Conv2d, max/average pooling, BatchNorm1d/2d, LayerNorm, Embedding, multi-head attention, GRU and LSTM |
 | Training | Cross entropy with class indices or probability labels, BCE with logits, L1, MSE, SGD with momentum and Nesterov, Adam, AdamW, gradient clipping and StepLR |
 | Sparse matrices | CPU COO and CSR, duplicate coalescing, transpose and sparse × dense products with gradients for values and dense inputs. See [the example](src/sparse.rs). |
 | Linear algebra | Single-matrix solve, inverse, determinant and Cholesky, plus a flattened L2 norm |
 | Data | Seeded mini-batches via `TensorDataset`, example-based DataLoader, distributed sampling and MNIST |
-| Parallelism | CPU matrix kernels and local worker threads. Call `sync_gradients()` explicitly after backward and before each optimizer step. See the [two-worker test](tests/integration/test_distributed.rs). |
+| Parallelism | CPU threads and single-process GPU replicas with host or NCCL collectives. See the [worker tests](tests/multi_device.rs). |
 
 ### Porting details
 
-* This Rust API covers a subset of PyTorch. Current limits include f32 arithmetic, first-order gradients, one GPU per process and thread-based data parallelism. It cannot load TorchScript or Python pickle files.
+* This Rust API covers a subset of PyTorch. It uses f32 tensor storage, scopes mixed precision to dense products and runs distributed workers in one process. Multi-node launchers, TorchScript and Python pickle files are unsupported.
 * Rust indices use `usize`. Cross-entropy class targets are integer-valued f32 tensors. Mean-reduced losses keep the original shape `[1]`. Use `sum_all()` for a scalar or `sum_dim(-1, false)` for the last axis. Legacy `sum(-1, false)` sums the entire tensor.
 * `Tensor::clone()` shares storage and gradient identity. Use `to_vec()` for a copy or `data()` for an immutable snapshot in logical order. A transpose creates a view. Reading a non-contiguous view as a flat buffer materializes it. Matrix products can read last-two-axis transposes directly.
-* `Tensor::grad()` replaces the old public gradient field. Raw `CTensor` pointers and the native build script are gone. Use `set_requires_grad(false)` to freeze a shared leaf. Constructors and layer forwards validate inputs with `Result` where indicated. Invalid dimensions on infallible tensor operations panic.
+* `Tensor::device` now holds a `Device`. Use `device.name()` to obtain its canonical name. `Tensor::grad()` replaces the old public gradient field. Raw `CTensor` pointers and the native build script are gone. Use `set_requires_grad(false)` to freeze a shared leaf. Constructors and layer forwards validate inputs with `Result` where indicated. Invalid dimensions on infallible tensor operations panic.
 * Convolution and pooling use square kernels. Attention accepts matching batch dimensions and supports causal masking. Recurrent layers run forward in time and expect batch-first or unbatched sequences.
 
 ## Performance and verification

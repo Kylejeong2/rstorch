@@ -15,6 +15,10 @@ RUSTDOCFLAGS="-D warnings" cargo doc --locked --all-features --no-deps
 | `engine` | Finite differences, saved values, repeated edges, a 20,000-op graph, views, reductions, gather and batched products |
 | `test_cpu_kernels` | Matrix results against scalar f64 arithmetic, non-square parallel products, partial tiles and unsupported devices |
 | `neural`, `layers`, `recurrent` | Checkpoints, losses, train/eval, vision, attention and recurrent gradient fixtures |
+| `amp` | Nested precision scopes, forward and backward rounding, scaler resume, overflow handling and skipped updates |
+| `higher_order`, `neural_derivatives` | Repeated derivatives, Hessian-vector products, PyTorch fixtures and finite differences for neural layers |
+| `metal_kernels` | Matrix tiles, partial batches, transposes, buffer reuse and mixed products on Apple GPUs |
+| `multi_device` | Rank placement, uneven shards, overflow across replicas, worker failures, explicit buffer sync and CUDA collectives |
 | `devices` | Device transfers, GPU outputs and gradients, reduction and transpose edge cases, optimizer resume, readback counts and explicit failure on unavailable devices |
 | `sparse`, `checkpoint_cast` | Sparse products and derivatives, mixed floating-point checkpoints and atomic validation |
 | `optimizers` | Multi-step optimizer updates, clipping, shared weights, scheduling and resume |
@@ -29,9 +33,13 @@ For example, `cargo test --test engine` runs just the tensor graph checks. For t
 The standard suites run without requiring a GPU. Run the matching hardware test explicitly. A missing adapter or runtime fails that test.
 
 ```sh
-cargo test --locked --release --features metal --test devices metal_backend -- --ignored --exact
-cargo test --locked --release --features cuda --test devices cuda_backend -- --ignored --exact
+cargo test --locked --release --features metal --test devices --test metal_kernels --test amp --test higher_order --test multi_device -- --include-ignored
+cargo test --locked --release --features cuda --test devices --test amp -- --ignored
+cargo test --locked --release --features cuda --lib device::cuda::tests::adapter_isolation_and_cast_products -- --ignored --exact
+cargo test --locked --release --features nccl --test multi_device -- --ignored
 ```
+
+The final command needs two NVIDIA GPUs and NCCL. It repeats the same update with host staging and direct NCCL transfers. The mixed-precision tests require BF16-capable hardware.
 
 With CUDA enabled, CPU-only tests check the cuBLAS layout for all 16 combinations of transpose and batch broadcasting. The Linux CI job also installs the standalone NVRTC library to compile every kernel to PTX. An NVIDIA GPU is still required to exercise memory transfers, driver launches and cuBLAS execution.
 
@@ -39,12 +47,15 @@ With CUDA enabled, CPU-only tests check the cuBLAS layout for all 16 combination
 
 ```sh
 uv run --python 3.12 --with torch --with safetensors --with numpy scripts/parity.py
-uv run --python 3.12 --with torch --with safetensors --with numpy scripts/parity.py --device metal
+uv run --python 3.12 --with torch --with safetensors --with numpy scripts/parity.py --device metal --mixed
 uv run --python 3.12 --with torch --with safetensors --with numpy scripts/torch_bench.py
 uv run --python 3.12 --with torch scripts/compare_matmul.py cpu --rounds 7
+uv run --python 3.12 --with torch scripts/compare_matmul.py metal --rounds 11
 ```
 
-The [parity script](../scripts/parity.py) writes a temporary PyTorch checkpoint, runs the [Rust training example](../examples/parity.rs), and checks five AdamW updates on the same inputs. It compares logits, cross entropy, input gradients, every parameter gradient and the final weights with `atol=2e-6` and `rtol=2e-5`. It also loads the final Rust checkpoint into PyTorch in strict mode. The model uses two linear layers, GELU and LayerNorm.
+The [parity script](../scripts/parity.py) writes a temporary PyTorch checkpoint, runs the [Rust training example](../examples/parity.rs), and checks five AdamW updates on the same inputs. It compares logits, cross entropy, input gradients, every parameter gradient, input Hessian-vector products and the final weights with `atol=2e-6` and `rtol=2e-5`. It also loads the final Rust checkpoint into PyTorch in strict mode. The model uses two linear layers, GELU and LayerNorm.
+
+With `--mixed`, a separate comparison uses PyTorch to round FP16 and BF16 operands before FP32 products and gradient calculations. This tests the explicit rstorch accumulation policy independently of PyTorch autocast defaults.
 
 The [matrix comparison](../scripts/compare_matmul.py) also accepts `metal` or `cuda`. It uses the same number of iterations on both sides, synchronizes each sample, and checks each output against PyTorch outside the timer.
 

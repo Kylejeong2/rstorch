@@ -8,13 +8,18 @@ flowchart LR
     Storage --> Metal["Metal buffers, MPS and shaders"]
     Storage --> CUDA["CUDA buffers, cuBLAS and NVRTC"]
     Sparse["COO / CSR"] --> CPU
+    AMP["Autocast operands"] --> CPU
+    AMP --> Metal
+    AMP --> CUDA
     CPU --> Graph["Reverse-mode graph"]
     Metal --> Graph
     CUDA --> Graph
     Module --> Tensor
     Module -->|named weights and buffers| SafeTensors
+    Graph -->|create graph| Graph
     Graph -->|backward| Gradients["Leaf gradients"]
     Gradients -->|optional worker average| ProcessGroup
-    ProcessGroup --> Optimizer
+    ProcessGroup -->|Host or NCCL| Scaler["Optional unscale and overflow check"]
+    Scaler --> Optimizer
     Gradients --> Optimizer["SGD, Adam, AdamW"]
     Optimizer -->|updates| Storage
